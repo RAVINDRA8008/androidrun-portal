@@ -67,7 +67,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             ./gradlew assembleRelease --no-daemon -PversionName="${VERSION_NAME}" -PversionCode="${VERSION_CODE}"
           else
-            ./gradlew assembleDebug --no-daemon
+            ./gradlew testDebugUnitTest assembleDebug --no-daemon
           fi
 
       - name: Verify APK version metadata
