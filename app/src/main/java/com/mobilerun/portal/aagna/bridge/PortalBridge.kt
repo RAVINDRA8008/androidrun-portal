@@ -15,10 +15,13 @@ import android.view.accessibility.AccessibilityNodeInfo
 import com.mobilerun.portal.api.ApiResponse
 import com.mobilerun.portal.input.MobilerunKeyboardIME
 import com.mobilerun.portal.input.TextInputResult
+import com.mobilerun.portal.model.ElementNode
 import com.mobilerun.portal.service.GestureController
 import com.mobilerun.portal.service.MobilerunAccessibilityService
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 
@@ -81,18 +84,25 @@ class PortalBridge(private val context: Context) {
         }
 
         val rawNodes = runCatching { svc.getVisibleElements() }.getOrElse { emptyList() }
-        val snapshots = ArrayList<RawElementSnapshot>(rawNodes.size)
-        for ((index, el) in rawNodes.withIndex()) {
+        val flatNodes = flattenElements(rawNodes)
+        val snapshots = ArrayList<RawElementSnapshot>(flatNodes.size)
+        for ((index, el) in flatNodes.withIndex()) {
             val snap = runCatching {
                 val node = el.nodeInfo
                 val isPassword = runCatching { node.isPassword }.getOrDefault(false)
                 val contentDesc = runCatching { node.contentDescription?.toString().orEmpty() }.getOrDefault("")
                 val nodePkg = runCatching { node.packageName?.toString().orEmpty() }.getOrDefault("")
-                val resId = runCatching { node.viewIdResourceName.orEmpty() }
-                    .getOrDefault("")
-                    .ifEmpty { el.id }
+                val resId = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")
                 val isClickable = runCatching { node.isClickable }.getOrDefault(false)
                 val isEditable = runCatching { node.isEditable }.getOrDefault(false)
+                val tappable = isClickable || isEditable || el.clickableIndex >= 0
+                val effectiveClickableIndex = if (el.clickableIndex >= 0) {
+                    el.clickableIndex
+                } else if (tappable) {
+                    index
+                } else {
+                    -1
+                }
                 val rect = el.rect
                 RawElementSnapshot(
                     index = index,
@@ -105,8 +115,8 @@ class PortalBridge(private val context: Context) {
                     top = rect.top,
                     right = rect.right,
                     bottom = rect.bottom,
-                    clickable = isClickable || el.clickableIndex >= 0,
-                    clickableIndex = el.clickableIndex,
+                    clickable = tappable,
+                    clickableIndex = effectiveClickableIndex,
                     editable = isEditable,
                     isPassword = isPassword
                 )
@@ -250,9 +260,33 @@ class PortalBridge(private val context: Context) {
         return fallbackTypeViaAccessibility(action)
     }
 
+    private fun flattenElements(roots: List<ElementNode>): List<ElementNode> {
+        if (roots.isEmpty()) return emptyList()
+        val result = ArrayList<ElementNode>(roots.size * 4)
+        val visited = Collections.newSetFromMap(IdentityHashMap<ElementNode, Boolean>())
+        fun visit(node: ElementNode) {
+            if (!visited.add(node)) return
+            result.add(node)
+            for (child in node.children) {
+                visit(child)
+            }
+        }
+        for (root in roots) {
+            visit(root)
+        }
+        return result
+    }
+
     private fun fallbackTypeViaAccessibility(action: AgentAction.Type): ActionResult {
         val svc = MobilerunAccessibilityService.getInstance()
             ?: return ActionResult(false, "Accessibility service not connected", action.name)
+
+        // Prefer Portal's inputText which handles findEditableNode fallback, append (clear=false), and cursor selection.
+        val serviceInputOk = runCatching { svc.inputText(action.text, action.clear) }.getOrDefault(false)
+        if (serviceInputOk) {
+            return ActionResult(true, "Typed via Accessibility service inputText", action.name)
+        }
+
         val focused = runCatching { svc.getPhoneState().focusedElement }.getOrNull()
             ?: return ActionResult(false, "No focused input field", action.name)
         return try {
@@ -287,7 +321,9 @@ class PortalBridge(private val context: Context) {
             "back" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_BACK, "back", action.name)
             "home" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_HOME, "home", action.name)
             "recents" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_RECENTS, "recents", action.name)
-            "enter" -> sendKeyCode(KeyEvent.KEYCODE_ENTER, action.name, allowImeEnterFallback = true)
+            "enter", "search" -> sendKeyCode(KeyEvent.KEYCODE_ENTER, action.name, allowImeEnterFallback = true)
+            "tab" -> sendKeyCode(KeyEvent.KEYCODE_TAB, action.name, allowImeEnterFallback = false)
+            "space" -> sendKeyCode(KeyEvent.KEYCODE_SPACE, action.name, allowImeEnterFallback = false)
             "delete", "backspace" -> sendKeyCode(KeyEvent.KEYCODE_DEL, action.name, allowImeEnterFallback = false)
             else -> {
                 val numericCode = key.toIntOrNull()
@@ -350,6 +386,14 @@ class PortalBridge(private val context: Context) {
     private fun executeStartApp(action: AgentAction.StartApp): ActionResult {
         val targetPkg = resolveLaunchablePackage(action.appId)
             ?: return ActionResult(false, "App not found: ${action.appId}", action.name)
+        if (PrivacyFirewall.isProtectedScreen(targetPkg)) {
+            return ActionResult(
+                success = false,
+                message = "Protected banking/UPI app ($targetPkg) cannot be opened by the agent. Hand off to user.",
+                actionName = action.name,
+                requiresUserHandoff = true
+            )
+        }
         val launchIntent = context.packageManager.getLaunchIntentForPackage(targetPkg)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         } ?: return ActionResult(false, "Cannot launch package: $targetPkg", action.name)

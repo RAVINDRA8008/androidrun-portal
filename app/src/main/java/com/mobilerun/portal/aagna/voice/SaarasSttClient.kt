@@ -2,12 +2,14 @@ package com.mobilerun.portal.aagna.voice
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
+import android.os.Build
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -81,6 +83,7 @@ class SaarasSttClient(
     private val running = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
     private val bargedInThisUtterance = AtomicBoolean(false)
+    private val fatalErrorEmitted = AtomicBoolean(false)
     private val consecutiveRetries = AtomicInteger(0)
     private val released = AtomicBoolean(false)
     private val connectionLock = Any()
@@ -99,6 +102,12 @@ class SaarasSttClient(
 
     @Volatile
     private var previousAudioMode: Int? = null
+
+    @Volatile
+    private var previousSpeakerphoneOn: Boolean? = null
+
+    @Volatile
+    private var communicationDeviceSetByUs = false
 
     @Volatile
     private var lastErrorStatusCode: Int? = null
@@ -140,6 +149,7 @@ class SaarasSttClient(
 
         consecutiveRetries.set(0)
         bargedInThisUtterance.set(false)
+        fatalErrorEmitted.set(false)
         lastErrorStatusCode = null
         lastErrorCode = null
         lastActivityAtMs = System.currentTimeMillis()
@@ -232,6 +242,8 @@ class SaarasSttClient(
                     return
                 }
                 consecutiveRetries.set(0)
+                bargedInThisUtterance.set(false)
+                fatalErrorEmitted.set(false)
                 lastErrorStatusCode = null
                 lastErrorCode = null
                 lastActivityAtMs = System.currentTimeMillis()
@@ -329,6 +341,9 @@ class SaarasSttClient(
                     errorStatusCode = lastErrorStatusCode,
                     errorCode = lastErrorCode
                 )
+                if (!retryable) {
+                    fatalErrorEmitted.set(true)
+                }
                 listener.onError(message, retryable)
             }
 
@@ -371,7 +386,9 @@ class SaarasSttClient(
         if (!running.get() || released.get()) return
 
         val effectiveStatus = httpStatus ?: lastErrorStatusCode
-        val retryable = VoiceDsp.shouldRetryWsClose(
+        val isNormalIdleCloseWhileRunning =
+            closeCode == 1000 && effectiveStatus !in setOf(401, 402, 403)
+        val retryable = isNormalIdleCloseWhileRunning || VoiceDsp.shouldRetryWsClose(
             closeCode = closeCode,
             errorStatusCode = effectiveStatus,
             errorCode = lastErrorCode
@@ -379,7 +396,9 @@ class SaarasSttClient(
 
         if (!retryable) {
             val detail = if (effectiveStatus != null) "HTTP $effectiveStatus / WS $closeCode" else "WS $closeCode"
-            listener.onError("STT disconnected ($detail): $reason", false)
+            if (fatalErrorEmitted.compareAndSet(false, true)) {
+                listener.onError("STT disconnected ($detail): $reason", false)
+            }
             stop()
             return
         }
@@ -435,17 +454,59 @@ class SaarasSttClient(
                 previousAudioMode = audioManager.mode
             }
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = audioManager.availableCommunicationDevices
+                val hasExternalHeadset = devices.any { dev ->
+                    dev.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES ||
+                        dev.type == AudioDeviceInfo.TYPE_USB_HEADSET ||
+                        dev.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET
+                }
+                if (!hasExternalHeadset) {
+                    val speaker = devices.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                    if (speaker != null && audioManager.setCommunicationDevice(speaker)) {
+                        communicationDeviceSetByUs = true
+                    }
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val hasHeadset = audioManager.isWiredHeadsetOn || audioManager.isBluetoothScoOn
+                if (!hasHeadset) {
+                    if (previousSpeakerphoneOn == null) {
+                        @Suppress("DEPRECATION")
+                        previousSpeakerphoneOn = audioManager.isSpeakerphoneOn
+                    }
+                    @Suppress("DEPRECATION")
+                    audioManager.isSpeakerphoneOn = true
+                }
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Unable to set MODE_IN_COMMUNICATION: ${e.message}")
         }
     }
 
     private fun restoreAudioMode() {
-        val prev = previousAudioMode ?: return
+        val prev = previousAudioMode
+        val prevSpeaker = previousSpeakerphoneOn
+        val clearCommDevice = communicationDeviceSetByUs
         previousAudioMode = null
+        previousSpeakerphoneOn = null
+        communicationDeviceSetByUs = false
         try {
             val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
-            audioManager.mode = prev
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                if (clearCommDevice) {
+                    audioManager.clearCommunicationDevice()
+                }
+            } else if (prevSpeaker != null) {
+                @Suppress("DEPRECATION")
+                audioManager.isSpeakerphoneOn = prevSpeaker
+            }
+            if (prev != null) {
+                audioManager.mode = prev
+            }
         } catch (e: Exception) {
             Log.w(TAG, "Unable to restore audio mode: ${e.message}")
         }
@@ -500,6 +561,7 @@ class SaarasSttClient(
         val thread = Thread({
             val chunk = ByteArray(VoiceDsp.STT_CHUNK_BYTES)
             var filled = 0
+            var consecutiveReadErrors = 0
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val read = try {
                     record.read(chunk, filled, VoiceDsp.STT_CHUNK_BYTES - filled)
@@ -507,6 +569,7 @@ class SaarasSttClient(
                     break
                 }
                 if (read > 0) {
+                    consecutiveReadErrors = 0
                     filled += read
                     if (filled >= VoiceDsp.STT_CHUNK_BYTES) {
                         val ws = webSocket
@@ -522,7 +585,18 @@ class SaarasSttClient(
                 } else if (read == 0) {
                     continue
                 } else {
-                    Log.w(TAG, "AudioRecord.read error: $read")
+                    consecutiveReadErrors++
+                    Log.w(TAG, "AudioRecord.read error: $read ($consecutiveReadErrors/10)")
+                    if (consecutiveReadErrors >= 10) {
+                        if (fatalErrorEmitted.compareAndSet(false, true)) {
+                            listener.onError("AudioRecord read error: $read", false)
+                        }
+                        try {
+                            scheduler.execute { stop() }
+                        } catch (_: Exception) {
+                        }
+                        break
+                    }
                     try {
                         Thread.sleep(20L)
                     } catch (_: InterruptedException) {

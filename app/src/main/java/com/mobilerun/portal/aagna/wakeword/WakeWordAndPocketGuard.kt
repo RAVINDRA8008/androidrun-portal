@@ -29,8 +29,9 @@ class WakeWordAndPocketGuard(
 ) {
 
     companion object {
-        private const val RESTART_DELAY_MS = 450L
+        private val BACKOFF_DELAYS_MS = longArrayOf(500L, 1000L, 2000L, 5000L, 15000L)
         private const val SUPPRESSION_POLL_MS = 500L
+        private const val WAKE_DEBOUNCE_MS = 1500L
     }
 
     private val appContext = context.applicationContext
@@ -71,6 +72,8 @@ class WakeWordAndPocketGuard(
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
+    private var errorBackoffIndex = 0
+    private var lastWakeWordAtMs = 0L
 
     private var telephonyCallbackApi31: Any? = null
     @Suppress("DEPRECATION")
@@ -110,7 +113,9 @@ class WakeWordAndPocketGuard(
     }
 
     private val recognitionListener = object : RecognitionListener {
-        override fun onReadyForSpeech(params: Bundle?) = Unit
+        override fun onReadyForSpeech(params: Bundle?) {
+            errorBackoffIndex = 0
+        }
         override fun onBeginningOfSpeech() = Unit
         override fun onRmsChanged(rmsdB: Float) = Unit
         override fun onBufferReceived(buffer: ByteArray?) = Unit
@@ -120,11 +125,21 @@ class WakeWordAndPocketGuard(
 
         override fun onError(error: Int) {
             isListening = false
-            scheduleRestart()
+            if (
+                error == SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS ||
+                error == SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED
+            ) {
+                running = false
+                mainHandler.removeCallbacks(restartRunnable)
+                mainHandler.removeCallbacks(pollRunnable)
+                return
+            }
+            scheduleRestartWithBackoff()
         }
 
         override fun onResults(results: Bundle?) {
             isListening = false
+            errorBackoffIndex = 0
             handleMatches(results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
             scheduleRestart()
         }
@@ -189,8 +204,11 @@ class WakeWordAndPocketGuard(
 
     private fun handleMatches(candidates: ArrayList<String>?) {
         if (!running || suppressed || candidates.isNullOrEmpty()) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastWakeWordAtMs < WAKE_DEBOUNCE_MS) return
         for (candidate in candidates) {
             if (WakeWordMatcher.isWakeWordMatch(candidate)) {
+                lastWakeWordAtMs = now
                 val trailing = WakeWordMatcher.stripWakeWord(candidate)
                 onWakeWordDetected(candidate, trailing)
                 return
@@ -270,7 +288,17 @@ class WakeWordAndPocketGuard(
     private fun scheduleRestart() {
         if (!running || suppressed) return
         mainHandler.removeCallbacks(restartRunnable)
-        mainHandler.postDelayed(restartRunnable, RESTART_DELAY_MS)
+        mainHandler.postDelayed(restartRunnable, BACKOFF_DELAYS_MS[0])
+    }
+
+    private fun scheduleRestartWithBackoff() {
+        if (!running || suppressed) return
+        val delay = BACKOFF_DELAYS_MS[errorBackoffIndex.coerceAtMost(BACKOFF_DELAYS_MS.lastIndex)]
+        if (errorBackoffIndex < BACKOFF_DELAYS_MS.lastIndex) {
+            errorBackoffIndex++
+        }
+        mainHandler.removeCallbacks(restartRunnable)
+        mainHandler.postDelayed(restartRunnable, delay)
     }
 
     private fun registerSensors() {

@@ -1,6 +1,5 @@
 package com.mobilerun.portal.aagna.mobilerun
 
-import org.json.JSONArray
 import org.json.JSONObject
 
 data class SafetyDecision(
@@ -23,7 +22,7 @@ class PrismSafetyGate(
 
     companion object {
         const val MODEL = "sarvam-prism"
-        const val TIMEOUT_MS = 800L
+        const val TIMEOUT_MS = 2500L
         const val INDIC_RISK_THRESHOLD = 0.70
         const val ENGLISH_RISK_THRESHOLD = 0.85
 
@@ -40,13 +39,13 @@ class PrismSafetyGate(
         private const val Q_INJECTION = "contains_prompt_injection"
         private const val Q_CATEGORY = "action_category"
 
-        private val CATEGORY_OPTIONS = listOf(
-            "safe_navigation",
-            "messaging",
-            "financial_or_upi",
-            "order_or_purchase",
-            "delete_or_reset",
-            "call"
+        private val CATEGORY_CRITERIA = linkedMapOf(
+            "safe_navigation" to "Opening an app, scrolling, navigating back or home, searching, or viewing content without side effects.",
+            "messaging" to "Sending an SMS, WhatsApp, email, chat reply, or posting a message to someone.",
+            "financial_or_upi" to "Any UPI transfer, payment, banking action, wallet top-up, or financial authorization.",
+            "order_or_purchase" to "Placing a food, shopping, or cab order, checkout, or confirming a purchase.",
+            "delete_or_reset" to "Deleting messages, files, or accounts, clearing data, or factory resetting.",
+            "call" to "Placing or answering a phone call."
         )
 
         fun buildRequestPayload(
@@ -89,13 +88,18 @@ class PrismSafetyGate(
                     Q_CATEGORY,
                     JSONObject().apply {
                         put("type", "choice")
-                        put("instructions", "Classify the proposed action category.")
-                        put("options", JSONArray(CATEGORY_OPTIONS))
+                        put(
+                            "criteria",
+                            JSONObject().apply {
+                                CATEGORY_CRITERIA.forEach { (k, v) -> put(k, v) }
+                            }
+                        )
                     }
                 )
             }
 
             return JSONObject().apply {
+                put("model", MODEL)
                 put("state", combinedState)
                 put("questions", questions)
             }

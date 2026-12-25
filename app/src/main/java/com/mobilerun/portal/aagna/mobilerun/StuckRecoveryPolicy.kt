@@ -24,11 +24,13 @@ class StuckRecoveryPolicy {
         const val UNCHANGED_SCREEN_STOP = 5
         const val REPEATED_FINGERPRINT_WARN = 3
         const val REPEATED_FINGERPRINT_STOP = 4
+        const val MAX_CONSECUTIVE_WAITS = 5
     }
 
     private var lastActionKey: String? = null
     private var trailingSameActionCount = 0
     private var trailingUnchangedCount = 0
+    private var consecutiveWaits = 0
     private val visitCounts = HashMap<String, Int>()
 
     fun recordStep(
@@ -36,6 +38,27 @@ class StuckRecoveryPolicy {
         screenChanged: Boolean,
         fingerprintDigest: String
     ): RecoveryDecision {
+        if (action is AgentAction.Wait) {
+            consecutiveWaits++
+            lastActionKey = "wait"
+            trailingSameActionCount = consecutiveWaits
+            if (consecutiveWaits >= MAX_CONSECUTIVE_WAITS) {
+                return RecoveryDecision(
+                    status = RecoveryStatus.STOP,
+                    reason = "stuck",
+                    guidance = "Waited $consecutiveWaits consecutive times with no progress. Stop and ask the user for help."
+                )
+            }
+            if (consecutiveWaits >= SAME_ACTION_WARN) {
+                return RecoveryDecision(
+                    status = RecoveryStatus.WARN,
+                    reason = "stuck",
+                    guidance = "Waited $consecutiveWaits times. Try interacting with the screen or going back."
+                )
+            }
+            return RecoveryDecision(status = RecoveryStatus.OK)
+        }
+        consecutiveWaits = 0
         val actionKey = canonicalActionKey(action)
         if (actionKey == lastActionKey) {
             trailingSameActionCount++
@@ -106,6 +129,7 @@ class StuckRecoveryPolicy {
         lastActionKey = null
         trailingSameActionCount = 0
         trailingUnchangedCount = 0
+        consecutiveWaits = 0
         visitCounts.clear()
     }
 

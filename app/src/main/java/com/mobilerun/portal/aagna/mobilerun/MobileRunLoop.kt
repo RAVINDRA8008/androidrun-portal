@@ -41,7 +41,8 @@ class MobileRunLoop(
     private val appCards: AppCardRepository? = null,
     private val stuckPolicy: StuckRecoveryPolicy = StuckRecoveryPolicy(),
     private val callbacks: LoopCallbacks? = null,
-    private val cancelled: AtomicBoolean = AtomicBoolean(false)
+    private val cancelled: AtomicBoolean = AtomicBoolean(false),
+    private val sleeper: (Long) -> Unit = Thread::sleep
 ) {
 
     fun run(goal: String): LoopResult {
@@ -49,6 +50,10 @@ class MobileRunLoop(
         var stepsExecuted = 0
         val completedSubgoals = ArrayList<String>()
         var lastFailure: String? = null
+        var lastCompleteMessage = ""
+        val recentActions = ArrayList<ActionRecord>()
+        var lastStep: LastStepDetail? = null
+        var pendingPlan: ManagerPlan? = null
 
         var obs = driver.observeScreen()
             ?: return LoopResult(false, "Accessibility service unavailable", 0, "no_screen")
@@ -66,15 +71,18 @@ class MobileRunLoop(
                 return LoopResult(false, "Cancelled by user", stepsExecuted, "cancelled")
             }
 
-            callbacks?.onStatus("Planning next steps...")
-            val appCard = appCards?.getGuideForPackage(obs.packageName)
-            val plan = manager.plan(
-                goal = goal,
-                screenText = obs.wrappedPromptText,
-                completedSubgoals = completedSubgoals,
-                lastFailure = lastFailure,
-                appCard = appCard
-            )
+            val plan = pendingPlan ?: run {
+                callbacks?.onStatus("Planning next steps...")
+                val appCard = appCards?.getGuideForPackage(obs.packageName)
+                manager.plan(
+                    goal = goal,
+                    screenText = obs.wrappedPromptText,
+                    completedSubgoals = completedSubgoals,
+                    lastFailure = lastFailure,
+                    appCard = appCard
+                )
+            }
+            pendingPlan = null
             lastFailure = null
 
             if (plan.isComplete) {
@@ -95,8 +103,12 @@ class MobileRunLoop(
                 }
 
                 callbacks?.onStatus("Subgoal: $subgoal")
-                val recentActions = ArrayList<ActionRecord>()
-                var lastStep: LastStepDetail? = null
+                // Keep the last 2 actions and lastStep across subgoals so the Executor retains immediate context.
+                if (recentActions.size > 2) {
+                    val tail = recentActions.takeLast(2)
+                    recentActions.clear()
+                    recentActions.addAll(tail)
+                }
                 var recoveryHint: String? = null
                 var subgoalSucceeded = false
 
@@ -121,19 +133,28 @@ class MobileRunLoop(
                     obs = beforeObs
 
                     val subAppCard = appCards?.getGuideForPackage(beforeObs.packageName)
-                    val action = executor.selectAction(
-                        subgoal = subgoal,
-                        wrappedScreenTree = beforeObs.wrappedPromptText,
-                        validTapIndices = beforeObs.tapTargets.keys,
-                        recentActions = recentActions,
-                        lastStep = lastStep,
-                        appCard = subAppCard,
-                        recoveryHint = recoveryHint
-                    )
+                    val action = try {
+                        executor.selectAction(
+                            subgoal = subgoal,
+                            wrappedScreenTree = beforeObs.wrappedPromptText,
+                            validTapIndices = beforeObs.tapTargets.keys,
+                            recentActions = recentActions,
+                            lastStep = lastStep,
+                            appCard = subAppCard,
+                            recoveryHint = recoveryHint
+                        )
+                    } catch (e: IllegalArgumentException) {
+                        lastFailure = "Executor failed: ${e.message}"
+                        needsReplan = true
+                        break
+                    }
 
                     if (action is AgentAction.Complete) {
                         if (action.success) {
                             completedSubgoals.add(subgoal)
+                            if (action.message.isNotBlank()) {
+                                lastCompleteMessage = action.message
+                            }
                             subgoalSucceeded = true
                         } else {
                             lastFailure = action.message
@@ -191,11 +212,15 @@ class MobileRunLoop(
                         }
                     }
 
+                    if (cancelled.get()) {
+                        return LoopResult(false, "Cancelled by user", stepsExecuted, "cancelled")
+                    }
+
                     val result = driver.execute(action)
                     stepsExecuted++
                     callbacks?.onStep(stepsExecuted, subgoal, action, result)
 
-                    val afterObs = driver.observeScreen()
+                    val afterObs = waitAndObserveAfterAction(action, beforeObs)
                     if (afterObs?.blockedBySecureScreen == true) {
                         return LoopResult(
                             success = false,
@@ -207,12 +232,13 @@ class MobileRunLoop(
 
                     val screenChanged = afterObs != null &&
                         afterObs.fingerprint.digest != beforeObs.fingerprint.digest
+                    val resultSummary = if (result.success) result.message else "FAILED: ${result.message}"
 
                     recentActions.add(
                         ActionRecord(
                             step = stepsExecuted,
                             actionSummary = actionSummary,
-                            resultSummary = result.message,
+                            resultSummary = resultSummary,
                             screenChanged = screenChanged
                         )
                     )
@@ -225,7 +251,7 @@ class MobileRunLoop(
                         afterKeyboard = afterObs?.keyboardVisible ?: beforeObs.keyboardVisible,
                         screenChanged = screenChanged,
                         actionSummary = actionSummary,
-                        resultMessage = result.message
+                        resultMessage = resultSummary
                     )
 
                     if (afterObs != null) {
@@ -260,9 +286,33 @@ class MobileRunLoop(
             }
 
             if (!needsReplan) {
+                callbacks?.onStatus("Verifying goal completion...")
+                val verifyAppCard = appCards?.getGuideForPackage(obs.packageName)
+                val verifyPlan = manager.plan(
+                    goal = goal,
+                    screenText = obs.wrappedPromptText,
+                    completedSubgoals = completedSubgoals,
+                    lastFailure = null,
+                    appCard = verifyAppCard
+                )
+                if (verifyPlan.isComplete) {
+                    return LoopResult(
+                        success = verifyPlan.success,
+                        message = verifyPlan.completeMessage.ifBlank {
+                            lastCompleteMessage.ifBlank { "Completed all subgoals" }
+                        },
+                        stepsExecuted = stepsExecuted,
+                        stopReason = "completed"
+                    )
+                }
+                val hasNewSubgoals = verifyPlan.subgoals.any { it !in completedSubgoals }
+                if (hasNewSubgoals && stepsExecuted < PLANNING_MAX_STEPS) {
+                    pendingPlan = verifyPlan
+                    continue
+                }
                 return LoopResult(
                     success = true,
-                    message = plan.findings.ifBlank { "Completed all subgoals" },
+                    message = lastCompleteMessage.ifBlank { "Completed all subgoals" },
                     stepsExecuted = stepsExecuted,
                     stopReason = "completed"
                 )
@@ -277,11 +327,56 @@ class MobileRunLoop(
         )
     }
 
+    private fun waitAndObserveAfterAction(
+        action: AgentAction,
+        beforeObs: ScreenObservation
+    ): ScreenObservation? {
+        return when (action) {
+            is AgentAction.StartApp,
+            is AgentAction.OpenDeepLink -> {
+                var elapsed = 0L
+                var latest: ScreenObservation? = null
+                while (elapsed < APP_LAUNCH_TIMEOUT_MS) {
+                    sleeper(APP_LAUNCH_POLL_MS)
+                    elapsed += APP_LAUNCH_POLL_MS
+                    val obs = driver.observeScreen()
+                    latest = obs
+                    if (obs == null || obs.blockedBySecureScreen) return obs
+                    if (obs.packageName != beforeObs.packageName) return obs
+                }
+                latest
+            }
+            is AgentAction.Swipe -> {
+                val waitMs = (action.durationMs.coerceIn(10, 5000) + SWIPE_EXTRA_SETTLE_MS).toLong()
+                sleeper(waitMs)
+                driver.observeScreen()
+            }
+            is AgentAction.Tap,
+            is AgentAction.TapElement,
+            is AgentAction.Key,
+            is AgentAction.Type,
+            is AgentAction.StopApp -> {
+                sleeper(INTERACTION_SETTLE_MS)
+                driver.observeScreen()
+            }
+            is AgentAction.Wait,
+            is AgentAction.ListApps,
+            is AgentAction.Complete -> driver.observeScreen()
+        }
+    }
+
     private fun requiresSafetyCheck(action: AgentAction): Boolean = when (action) {
+        is AgentAction.TapElement,
+        is AgentAction.Tap,
+        is AgentAction.Type,
+        is AgentAction.OpenDeepLink,
+        is AgentAction.StopApp -> true
+        is AgentAction.Key -> action.nameOrCode.trim().lowercase() in setOf("enter", "search", "66")
+        is AgentAction.Swipe,
+        is AgentAction.StartApp,
         is AgentAction.Wait,
         is AgentAction.ListApps,
         is AgentAction.Complete -> false
-        else -> true
     }
 
     private fun summarizeAction(action: AgentAction): String = when (action) {
@@ -301,5 +396,9 @@ class MobileRunLoop(
     companion object {
         const val PLANNING_MAX_STEPS = 40
         const val SUBGOAL_STEPS = 10
+        private const val APP_LAUNCH_POLL_MS = 250L
+        private const val APP_LAUNCH_TIMEOUT_MS = 2000L
+        private const val SWIPE_EXTRA_SETTLE_MS = 250
+        private const val INTERACTION_SETTLE_MS = 500L
     }
 }

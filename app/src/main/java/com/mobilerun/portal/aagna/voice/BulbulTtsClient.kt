@@ -75,8 +75,12 @@ class BulbulTtsClient(
     private val wsExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "aagna-tts-worker").apply { isDaemon = true }
     }
+    private val playbackExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "aagna-tts-playback").apply { isDaemon = true }
+    }
 
-    @Volatile
+    private val pingLock = Any()
+    private var pingEpoch: Long = -1L
     private var pingFuture: ScheduledFuture<*>? = null
 
     fun isSpeaking(): Boolean = speaking.get()
@@ -103,8 +107,13 @@ class BulbulTtsClient(
             return
         }
 
-        // Bump active epoch so any previous utterance stops writing immediately.
-        val utteranceEpoch = maxOf(turnEpoch, activeEpoch.get() + 1L)
+        // Reject stale utterances whose epoch is older than the latest active/cancelled epoch.
+        val currentEpoch = activeEpoch.get()
+        if (turnEpoch < currentEpoch) {
+            onComplete?.invoke()
+            return
+        }
+        val utteranceEpoch = maxOf(turnEpoch, currentEpoch + 1L)
         activeEpoch.set(utteranceEpoch)
         closeActiveSocketOnly()
 
@@ -154,7 +163,7 @@ class BulbulTtsClient(
         val completedOnce = AtomicBoolean(false)
         fun finishUtterance(emitFadeTail: Boolean) {
             if (!completedOnce.compareAndSet(false, true)) return
-            cancelPing()
+            cancelPing(utteranceEpoch)
             if (activeEpoch.get() == utteranceEpoch) {
                 if (emitFadeTail) {
                     writeFadeOutTail(utteranceEpoch)
@@ -224,6 +233,13 @@ class BulbulTtsClient(
                     return
                 }
 
+                if (type == "error" || event == "error") {
+                    cancelPing(utteranceEpoch)
+                    finishUtterance(emitFadeTail = false)
+                    runCatching { webSocket.close(WS_NORMAL_CLOSE, "server_error") }
+                    return
+                }
+
                 if (isCompletionEvent(type) || isCompletionEvent(event)) {
                     finishUtterance(emitFadeTail = true)
                     runCatching { webSocket.close(WS_NORMAL_CLOSE, "done") }
@@ -235,7 +251,7 @@ class BulbulTtsClient(
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                cancelPing()
+                cancelPing(utteranceEpoch)
                 if (completedOnce.get()) return
                 if (activeEpoch.get() == utteranceEpoch && !released.get() &&
                     attempt < MAX_WS_RETRIES && VoiceDsp.shouldRetryWsClose(code, null)
@@ -249,11 +265,11 @@ class BulbulTtsClient(
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                cancelPing()
+                cancelPing(utteranceEpoch)
                 if (completedOnce.get()) return
                 val httpCode = response?.code
                 if (activeEpoch.get() == utteranceEpoch && !released.get() &&
-                    attempt < MAX_WS_RETRIES && VoiceDsp.shouldRetryWsClose(0, httpCode)
+                    attempt < MAX_WS_RETRIES && VoiceDsp.shouldRetryWsClose(1006, httpCode)
                 ) {
                     wsExecutor.execute {
                         openAndStream(text, utteranceEpoch, apiKey, speaker, languageCode, attempt + 1, onComplete)
@@ -278,37 +294,42 @@ class BulbulTtsClient(
             firstChunkPending = false
         }
 
-        VoiceDsp.applySoftLimiter(samples)
+        var processed = VoiceDsp.applySoftLimiter(samples)
         if (applyFadeInNow) {
-            VoiceDsp.applyFadeIn(samples, minOf(FADE_SAMPLES, samples.size))
+            processed = VoiceDsp.applyFadeIn(processed, SAMPLE_RATE, VoiceDsp.FADE_MS)
         }
-        val pcmBytes = VoiceDsp.shortsToLittleEndianBytes(samples)
+        val pcmBytes = VoiceDsp.shortsToLittleEndianBytes(processed)
+        val chunkLastSample = processed[processed.size - 1]
 
-        synchronized(audioLock) {
-            if (activeEpoch.get() != utteranceEpoch || released.get()) return
-            lastSample = samples[samples.size - 1]
-            val track = audioTrack ?: return
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
-                runCatching { track.play() }
-            }
-            runCatching {
-                track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+        playbackExecutor.execute {
+            synchronized(audioLock) {
+                if (activeEpoch.get() != utteranceEpoch || released.get()) return@synchronized
+                lastSample = chunkLastSample
+                val track = audioTrack ?: return@synchronized
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                    runCatching { track.play() }
+                }
+                runCatching {
+                    track.write(pcmBytes, 0, pcmBytes.size, AudioTrack.WRITE_BLOCKING)
+                }
             }
         }
     }
 
     private fun writeFadeOutTail(utteranceEpoch: Long) {
-        synchronized(audioLock) {
-            if (activeEpoch.get() != utteranceEpoch || released.get()) return
-            val track = audioTrack ?: return
-            if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return
-            val tail = ShortArray(FADE_SAMPLES) { lastSample }
-            VoiceDsp.applyFadeOut(tail, tail.size)
-            val tailBytes = VoiceDsp.shortsToLittleEndianBytes(tail)
-            runCatching {
-                track.write(tailBytes, 0, tailBytes.size, AudioTrack.WRITE_BLOCKING)
+        playbackExecutor.execute {
+            synchronized(audioLock) {
+                if (activeEpoch.get() != utteranceEpoch || released.get()) return@synchronized
+                val track = audioTrack ?: return@synchronized
+                if (track.playState != AudioTrack.PLAYSTATE_PLAYING) return@synchronized
+                val tail = ShortArray(FADE_SAMPLES) { lastSample }
+                val fadedTail = VoiceDsp.applyFadeOut(tail, SAMPLE_RATE, VoiceDsp.FADE_MS)
+                val tailBytes = VoiceDsp.shortsToLittleEndianBytes(fadedTail)
+                runCatching {
+                    track.write(tailBytes, 0, tailBytes.size, AudioTrack.WRITE_BLOCKING)
+                }
+                lastSample = 0
             }
-            lastSample = 0
         }
     }
 
@@ -318,7 +339,7 @@ class BulbulTtsClient(
     fun bargeInCancel() {
         activeEpoch.incrementAndGet()
         speaking.set(false)
-        cancelPing()
+        cancelPing(null)
         closeActiveSocketOnly()
 
         synchronized(audioLock) {
@@ -327,8 +348,8 @@ class BulbulTtsClient(
                 runCatching {
                     if (track.playState == AudioTrack.PLAYSTATE_PLAYING && lastSample != 0.toShort()) {
                         val tail = ShortArray(FADE_SAMPLES) { lastSample }
-                        VoiceDsp.applyFadeOut(tail, tail.size)
-                        val tailBytes = VoiceDsp.shortsToLittleEndianBytes(tail)
+                        val fadedTail = VoiceDsp.applyFadeOut(tail, SAMPLE_RATE, VoiceDsp.FADE_MS)
+                        val tailBytes = VoiceDsp.shortsToLittleEndianBytes(fadedTail)
                         track.write(tailBytes, 0, tailBytes.size, AudioTrack.WRITE_NON_BLOCKING)
                     }
                     track.pause()
@@ -357,24 +378,32 @@ class BulbulTtsClient(
         }
         scheduler.shutdownNow()
         wsExecutor.shutdownNow()
+        playbackExecutor.shutdownNow()
     }
 
     private fun startPing(ws: WebSocket, utteranceEpoch: Long) {
-        cancelPing()
-        pingFuture = runCatching {
-            scheduler.scheduleAtFixedRate({
-                if (activeEpoch.get() == utteranceEpoch && !released.get()) {
-                    runCatching { ws.send("""{"type":"ping"}""") }
-                } else {
-                    cancelPing()
-                }
-            }, PING_INTERVAL_SEC, PING_INTERVAL_SEC, TimeUnit.SECONDS)
-        }.getOrNull()
+        synchronized(pingLock) {
+            runCatching { pingFuture?.cancel(false) }
+            pingEpoch = utteranceEpoch
+            pingFuture = runCatching {
+                scheduler.scheduleAtFixedRate({
+                    if (activeEpoch.get() == utteranceEpoch && !released.get()) {
+                        runCatching { ws.send("""{"type":"ping"}""") }
+                    } else {
+                        cancelPing(utteranceEpoch)
+                    }
+                }, PING_INTERVAL_SEC, PING_INTERVAL_SEC, TimeUnit.SECONDS)
+            }.getOrNull()
+        }
     }
 
-    private fun cancelPing() {
-        runCatching { pingFuture?.cancel(false) }
-        pingFuture = null
+    private fun cancelPing(expectedEpoch: Long? = null) {
+        synchronized(pingLock) {
+            if (expectedEpoch != null && pingEpoch != expectedEpoch) return
+            runCatching { pingFuture?.cancel(false) }
+            pingFuture = null
+            pingEpoch = -1L
+        }
     }
 
     private fun closeActiveSocketOnly() {
@@ -400,6 +429,7 @@ class BulbulTtsClient(
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT
         ).coerceAtLeast(SAMPLE_RATE / 10 * 2)
+        val bufferSize = maxOf(minBuf * 2, SAMPLE_RATE / 4 * 2)
 
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
@@ -414,7 +444,7 @@ class BulbulTtsClient(
         audioTrack = AudioTrack(
             attrs,
             format,
-            minBuf,
+            bufferSize,
             AudioTrack.MODE_STREAM,
             0
         ).apply {

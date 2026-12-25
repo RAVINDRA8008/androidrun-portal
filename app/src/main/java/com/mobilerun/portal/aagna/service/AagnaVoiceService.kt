@@ -36,6 +36,11 @@ class AagnaVoiceService : Service() {
         const val EXTRA_COMMAND = "command"
         const val CHANNEL_ID = "aagna_voice_fgs_channel"
         const val NOTIFICATION_ID = 4101
+        const val WAKE_CHANNEL_ID = "aagna_wake_channel"
+        const val WAKE_NOTIFICATION_ID = 4102
+
+        @Volatile
+        var isRunning: Boolean = false
 
         fun startIfPermitted(context: Context): Boolean {
             val granted = ContextCompat.checkSelfPermission(
@@ -102,15 +107,18 @@ class AagnaVoiceService : Service() {
         }.getOrDefault(false)
 
         if (!started) {
+            isRunning = false
             stopSelf()
             return START_NOT_STICKY
         }
 
+        isRunning = true
         startWakeWordGuard()
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
+        isRunning = false
         runCatching { wakeWordGuard?.release() }
         wakeWordGuard = null
         super.onDestroy()
@@ -137,13 +145,61 @@ class AagnaVoiceService : Service() {
         }
         runCatching { sendBroadcast(broadcast) }
 
-        val launch = Intent(this, AagnaAgentActivity::class.java).apply {
+        // Post a high-priority heads-up notification carrying EXTRA_COMMAND so
+        // Android 10-16 Background Activity Launch restrictions never silently drop it.
+        ensureWakeNotificationChannel()
+        val openIntent = Intent(this, AagnaAgentActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (trailingCommand.isNotBlank()) {
                 putExtra(EXTRA_COMMAND, trailingCommand)
             }
         }
-        runCatching { startActivity(launch) }
+        val openPending = PendingIntent.getActivity(
+            this,
+            WAKE_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val contentText = if (trailingCommand.isNotBlank()) {
+            "Tap to run: $trailingCommand"
+        } else {
+            "Tap to open Aagna and speak your command."
+        }
+        val wakeNotification = NotificationCompat.Builder(this, WAKE_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Hey Aagna detected")
+            .setContentText(contentText)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_CALL)
+            .setAutoCancel(true)
+            .setContentIntent(openPending)
+            .build()
+
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(WAKE_NOTIFICATION_ID, wakeNotification)
+        }
+
+        // Best-effort direct launch when BAL allows (e.g., overlay / foreground state).
+        runCatching { startActivity(openIntent) }
+    }
+
+    private fun ensureWakeNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+            if (manager.getNotificationChannel(WAKE_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    WAKE_CHANNEL_ID,
+                    "Aagna Wake Word Alerts",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Alerts when the Aagna wake word is detected."
+                    setShowBadge(true)
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
     }
 
     private fun ensureNotificationChannel() {

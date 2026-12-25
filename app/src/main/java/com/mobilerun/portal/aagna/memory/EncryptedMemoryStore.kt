@@ -51,6 +51,7 @@ class MemoryStoreCore(
 
     companion object {
         const val MAX_PROMPT_CHARS = 550
+        const val MAX_ENTRIES = 150
         const val KEY_ENTRIES = "entries_v1"
         const val KEY_INCOGNITO = "incognito_v1"
         const val KEY_API_KEY = "sarvam_api_key_v1"
@@ -88,8 +89,20 @@ class MemoryStoreCore(
                 timestampMs = nowMs
             )
             entries.add(entry)
+            pruneToMaxEntries(entries)
             persistEntriesLocked(entries)
             return true
+        }
+    }
+
+    private fun pruneToMaxEntries(entries: MutableList<MemoryEntry>) {
+        while (entries.size > MAX_ENTRIES) {
+            val oldestEpisodicIdx = entries.indexOfFirst { it.category == MemoryCategory.EPISODIC }
+            if (oldestEpisodicIdx >= 0) {
+                entries.removeAt(oldestEpisodicIdx)
+            } else {
+                entries.removeAt(0)
+            }
         }
     }
 

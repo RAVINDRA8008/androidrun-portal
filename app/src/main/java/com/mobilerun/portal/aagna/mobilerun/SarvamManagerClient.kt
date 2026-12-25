@@ -1,6 +1,7 @@
 package com.mobilerun.portal.aagna.mobilerun
 
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
 
 data class ManagerPlan(
@@ -168,7 +169,11 @@ open class SarvamManagerClient(
                 ?: throw IllegalArgumentException("Missing 'function' in tool call")
             val name = fn.optString("name", "")
             val rawArgs = fn.optString("arguments", "{}")
-            val args = JSONObject(rawArgs)
+            val args = try {
+                JSONObject(rawArgs)
+            } catch (e: JSONException) {
+                throw IllegalArgumentException("Malformed JSON arguments for $name: ${e.message}")
+            }
 
             return when (name) {
                 "complete" -> ManagerPlan(

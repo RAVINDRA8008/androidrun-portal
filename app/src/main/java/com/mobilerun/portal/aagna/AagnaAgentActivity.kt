@@ -1,10 +1,17 @@
 package com.mobilerun.portal.aagna
 
 import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -20,8 +27,10 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.mobilerun.portal.BuildConfig
+import com.mobilerun.portal.R
 import com.mobilerun.portal.aagna.bridge.ActionResult
 import com.mobilerun.portal.aagna.bridge.AgentAction
 import com.mobilerun.portal.aagna.bridge.PortalBridge
@@ -95,12 +104,44 @@ class AagnaAgentActivity : AppCompatActivity() {
     @Volatile
     private var pendingSafetyApproved: Boolean = false
 
+    private val safetyRequestToken = AtomicLong(0L)
+
+    @Volatile
+    private var activeSafetyToken: Long = -1L
+
+    private var suppressPocketSwitchListener = false
+    private var isActionReceiverRegistered = false
+
+    private val aagnaActionReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                ACTION_SAFETY_CONFIRM -> {
+                    val token = intent.getLongExtra(EXTRA_SAFETY_TOKEN, -1L)
+                    resolvePendingSafety(token = token, approved = true)
+                }
+                ACTION_SAFETY_CANCEL -> {
+                    val token = intent.getLongExtra(EXTRA_SAFETY_TOKEN, -1L)
+                    resolvePendingSafety(token = token, approved = false)
+                }
+                AagnaVoiceService.ACTION_WAKE_WORD -> {
+                    val cmd = intent.getStringExtra(AagnaVoiceService.EXTRA_COMMAND).orEmpty().trim()
+                    if (cmd.isNotEmpty()) {
+                        runOnUiThread {
+                            commandInput.setText(cmd)
+                            runGoal(cmd)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
         memoryStore = EncryptedMemoryStore(this)
         if (memoryStore.getSarvamApiKey().isBlank() && BuildConfig.DEFAULT_SARVAM_API_KEY.isNotBlank()) {
-            memoryStore.setSarvamApiKey(BuildConfig.DEFAULT_SARVAM_API_KEY)
+            runCatching { memoryStore.setSarvamApiKey(BuildConfig.DEFAULT_SARVAM_API_KEY) }
         }
 
         portalBridge = PortalBridge(this)
@@ -136,9 +177,14 @@ class AagnaAgentActivity : AppCompatActivity() {
 
                 override fun onBargeInTriggered(newTurnEpoch: Long, partialText: String) {
                     ttsClient.bargeInCancel()
-                    activeCancelled.set(true)
+                    val normalized = partialText.lowercase(Locale.ROOT)
+                    val isExplicitStop = STOP_WORDS.any { normalized.contains(it) }
+                    if (isExplicitStop) {
+                        activeCancelled.set(true)
+                    }
                     runOnUiThread {
-                        appendLog("  [Barge-in] Interrupting playback: $partialText")
+                        val suffix = if (isExplicitStop) " (stopping goal)" else ""
+                        appendLog("  [Barge-in] Interrupting playback$suffix: $partialText")
                     }
                 }
 
@@ -166,12 +212,53 @@ class AagnaAgentActivity : AppCompatActivity() {
         )
 
         buildUi()
+        restoreLogBuffer()
+        registerAagnaReceiver()
         refreshStatus()
+        handleIncomingCommandIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingCommandIntent(intent)
     }
 
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        syncPocketModeSwitch()
+    }
+
+    private fun handleIncomingCommandIntent(intent: Intent?) {
+        val cmd = intent?.getStringExtra(AagnaVoiceService.EXTRA_COMMAND)?.trim().orEmpty()
+        if (cmd.isNotEmpty()) {
+            intent?.removeExtra(AagnaVoiceService.EXTRA_COMMAND)
+            commandInput.setText(cmd)
+            runGoal(cmd)
+        }
+    }
+
+    private fun syncPocketModeSwitch() {
+        suppressPocketSwitchListener = true
+        pocketModeSwitch.isChecked = AagnaVoiceService.isRunning
+        suppressPocketSwitchListener = false
+    }
+
+    private fun registerAagnaReceiver() {
+        if (isActionReceiverRegistered) return
+        val filter = IntentFilter().apply {
+            addAction(ACTION_SAFETY_CONFIRM)
+            addAction(ACTION_SAFETY_CANCEL)
+            addAction(AagnaVoiceService.ACTION_WAKE_WORD)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            aagnaActionReceiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+        isActionReceiverRegistered = true
     }
 
     private fun buildUi() {
@@ -262,6 +349,7 @@ class AagnaAgentActivity : AppCompatActivity() {
             setTextColor(Color.parseColor(TEXT_PRIMARY))
             setPadding(0, px(2), 0, px(8))
             setOnCheckedChangeListener { _, isChecked ->
+                if (suppressPocketSwitchListener) return@setOnCheckedChangeListener
                 if (isChecked) startPocketModeService() else stopPocketModeService()
             }
         }
@@ -317,8 +405,7 @@ class AagnaAgentActivity : AppCompatActivity() {
         stopBtn = pillBtn("Stop") {
             activeCancelled.set(true)
             ttsClient.bargeInCancel()
-            pendingSafetyApproved = false
-            pendingSafetyLatch?.countDown()
+            resolvePendingSafety(token = activeSafetyToken, approved = false)
             appendLog("Stop requested.")
         }
         actionRow.addView(runBtn, LinearLayout.LayoutParams(0, px(44), 2f).apply { marginEnd = px(8) })
@@ -351,9 +438,7 @@ class AagnaAgentActivity : AppCompatActivity() {
                 setColor(Color.parseColor(GREEN))
             }
             setOnClickListener {
-                pendingSafetyApproved = true
-                safetyHoldCard.visibility = View.GONE
-                pendingSafetyLatch?.countDown()
+                resolvePendingSafety(token = activeSafetyToken, approved = true)
             }
         }
         safetyCancelBtn = Button(this).apply {
@@ -365,9 +450,7 @@ class AagnaAgentActivity : AppCompatActivity() {
                 setColor(Color.parseColor(RED))
             }
             setOnClickListener {
-                pendingSafetyApproved = false
-                safetyHoldCard.visibility = View.GONE
-                pendingSafetyLatch?.countDown()
+                resolvePendingSafety(token = activeSafetyToken, approved = false)
             }
         }
         confirmRow.addView(safetyConfirmBtn, LinearLayout.LayoutParams(0, px(44), 1f).apply { marginEnd = px(8) })
@@ -441,17 +524,28 @@ class AagnaAgentActivity : AppCompatActivity() {
     }
 
     private fun startPocketModeService() {
+        val needed = mutableListOf<String>()
         if (!hasAudioPermission()) {
-            pocketModeSwitch.isChecked = false
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
-            return
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasNotificationPermission()) {
+            needed.add(Manifest.permission.POST_NOTIFICATIONS)
+        }
+        if (needed.isNotEmpty()) {
+            if (!hasAudioPermission()) {
+                syncPocketModeSwitch()
+                ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_RECORD_AUDIO)
+                return
+            } else {
+                ActivityCompat.requestPermissions(this, needed.toTypedArray(), REQ_POST_NOTIFICATIONS)
+            }
         }
         runCatching {
             val intent = Intent(this, AagnaVoiceService::class.java)
             ContextCompat.startForegroundService(this, intent)
             appendLog("Pocket Mode & Wake-Word service started.")
         }.onFailure { e ->
-            pocketModeSwitch.isChecked = false
+            syncPocketModeSwitch()
             appendLog("Could not start Pocket Mode service: ${e.message}")
         }
     }
@@ -527,17 +621,38 @@ class AagnaAgentActivity : AppCompatActivity() {
         }
     }
 
+    private fun resolvePendingSafety(token: Long, approved: Boolean) {
+        if (token < 0L || token != activeSafetyToken) return
+        activeSafetyToken = -1L
+        pendingSafetyApproved = approved
+        pendingSafetyLatch?.countDown()
+        cancelSafetyNotification()
+        runOnUiThread {
+            if (::safetyHoldCard.isInitialized) {
+                safetyHoldCard.visibility = View.GONE
+            }
+        }
+    }
+
     private fun awaitInlineConfirmation(decision: SafetyDecision, actionSummary: String): Boolean {
+        val token = safetyRequestToken.incrementAndGet()
         val latch = CountDownLatch(1)
         pendingSafetyApproved = false
         pendingSafetyLatch = latch
+        activeSafetyToken = token
+
+        val riskText = String.format(Locale.US, "%.2f", decision.riskScore)
+        val detailText = "$actionSummary\n${decision.reason}\nCategory: ${decision.category} (risk $riskText)"
 
         runOnUiThread {
-            val riskText = String.format(Locale.US, "%.2f", decision.riskScore)
-            safetyHoldMessage.text =
-                "$actionSummary\n${decision.reason}\nCategory: ${decision.category} (risk $riskText)"
+            safetyHoldMessage.text = detailText
             safetyHoldCard.visibility = View.VISIBLE
         }
+
+        // Speak short prompt & post high-priority notification with Confirm/Cancel actions
+        // so the user can respond even when another app (e.g., YouTube/WhatsApp) is foregrounded.
+        speakReply("Confirmation needed: ${decision.reason}")
+        postSafetyConfirmationNotification(token, actionSummary, decision.reason)
 
         val answered = try {
             latch.await(SAFETY_CONFIRM_TIMEOUT_SEC, TimeUnit.SECONDS)
@@ -545,10 +660,90 @@ class AagnaAgentActivity : AppCompatActivity() {
             false
         }
 
+        if (activeSafetyToken == token) {
+            activeSafetyToken = -1L
+        }
         pendingSafetyLatch = null
+        cancelSafetyNotification()
         runOnUiThread { safetyHoldCard.visibility = View.GONE }
         // Fail-closed: timeout or interruption always denies the action.
         return answered && pendingSafetyApproved
+    }
+
+    private fun ensureSafetyNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+            if (manager.getNotificationChannel(SAFETY_CHANNEL_ID) == null) {
+                val channel = NotificationChannel(
+                    SAFETY_CHANNEL_ID,
+                    "Aagna Safety Confirmations",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Prompts requiring your approval before sensitive actions."
+                    setShowBadge(true)
+                }
+                manager.createNotificationChannel(channel)
+            }
+        }
+    }
+
+    private fun postSafetyConfirmationNotification(token: Long, actionSummary: String, reason: String) {
+        ensureSafetyNotificationChannel()
+        val openIntent = Intent(this, AagnaAgentActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val openPending = PendingIntent.getActivity(
+            this,
+            SAFETY_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val confirmIntent = Intent(ACTION_SAFETY_CONFIRM).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_SAFETY_TOKEN, token)
+        }
+        val confirmPending = PendingIntent.getBroadcast(
+            this,
+            (token * 2).toInt(),
+            confirmIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val cancelIntent = Intent(ACTION_SAFETY_CANCEL).apply {
+            setPackage(packageName)
+            putExtra(EXTRA_SAFETY_TOKEN, token)
+        }
+        val cancelPending = PendingIntent.getBroadcast(
+            this,
+            (token * 2 + 1).toInt(),
+            cancelIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val notification = NotificationCompat.Builder(this, SAFETY_CHANNEL_ID)
+            .setSmallIcon(R.mipmap.ic_launcher)
+            .setContentTitle("Safety confirmation needed")
+            .setContentText("$actionSummary — $reason")
+            .setStyle(NotificationCompat.BigTextStyle().bigText("$actionSummary\n$reason"))
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setCategory(NotificationCompat.CATEGORY_ALARM)
+            .setOngoing(true)
+            .setContentIntent(openPending)
+            .addAction(0, "Confirm", confirmPending)
+            .addAction(0, "Cancel", cancelPending)
+            .build()
+
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.notify(SAFETY_NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun cancelSafetyNotification() {
+        runCatching {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.cancel(SAFETY_NOTIFICATION_ID)
+        }
     }
 
     private fun speakReply(text: String) {
@@ -601,8 +796,31 @@ class AagnaAgentActivity : AppCompatActivity() {
             PackageManager.PERMISSION_GRANTED
     }
 
+    private fun hasNotificationPermission(): Boolean {
+        return Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+            PackageManager.PERMISSION_GRANTED
+    }
+
     private fun appendLog(line: String) {
-        logView.text = "${logView.text}\n$line".takeLast(3200)
+        synchronized(logBuffer) {
+            logBuffer.addLast(line)
+            while (logBuffer.size > MAX_LOG_LINES) {
+                logBuffer.removeFirst()
+            }
+            if (::logView.isInitialized) {
+                logView.text = logBuffer.joinToString("\n").takeLast(3200)
+            }
+        }
+    }
+
+    private fun restoreLogBuffer() {
+        synchronized(logBuffer) {
+            if (logBuffer.isEmpty()) {
+                logBuffer.addLast("Ready. Payment Shield protects PhonePe, GPay, Paytm, HDFC, SBI, ICICI & more.")
+            }
+            logView.text = logBuffer.joinToString("\n").takeLast(3200)
+        }
     }
 
     private fun sectionLabel(label: String) = TextView(this).apply {
@@ -659,8 +877,11 @@ class AagnaAgentActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         activeCancelled.set(true)
-        pendingSafetyApproved = false
-        pendingSafetyLatch?.countDown()
+        resolvePendingSafety(token = activeSafetyToken, approved = false)
+        if (isActionReceiverRegistered) {
+            runCatching { unregisterReceiver(aagnaActionReceiver) }
+            isActionReceiverRegistered = false
+        }
         sttClient.release()
         ttsClient.release()
         companionClient.shutdown()
@@ -670,7 +891,16 @@ class AagnaAgentActivity : AppCompatActivity() {
 
     companion object {
         private const val REQ_RECORD_AUDIO = 101
+        private const val REQ_POST_NOTIFICATIONS = 102
         private const val SAFETY_CONFIRM_TIMEOUT_SEC = 25L
+        private const val SAFETY_CHANNEL_ID = "aagna_safety_channel"
+        private const val SAFETY_NOTIFICATION_ID = 4201
+        private const val ACTION_SAFETY_CONFIRM = "com.mobilerun.portal.aagna.SAFETY_CONFIRM"
+        private const val ACTION_SAFETY_CANCEL = "com.mobilerun.portal.aagna.SAFETY_CANCEL"
+        private const val EXTRA_SAFETY_TOKEN = "safety_token"
+        private const val MAX_LOG_LINES = 80
+        private val STOP_WORDS = setOf("stop", "cancel", "ruk", "aapu")
+        private val logBuffer = ArrayDeque<String>()
 
         private const val BG_DARK = "#0C0B0A"
         private const val CARD_BG = "#161412"

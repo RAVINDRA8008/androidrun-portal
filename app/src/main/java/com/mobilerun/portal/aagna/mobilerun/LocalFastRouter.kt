@@ -7,7 +7,6 @@ import android.hardware.camera2.CameraManager
 import android.media.AudioManager
 import android.net.Uri
 import android.provider.AlarmClock
-import com.mobilerun.portal.aagna.InProcessDeviceBridge
 import java.util.Locale
 
 sealed class FastCommand {
@@ -68,14 +67,48 @@ object LocalFastRouter {
     private val COMPLEX_TASK_MARKERS = listOf(
         " and ",
         " then ",
+        " to ",
+        " for ",
         " message ",
         " send ",
         " search ",
+        " find ",
+        " watch ",
         " order ",
         " play ",
         " book ",
         " buy ",
-        " reply "
+        " reply ",
+        " call ",
+        " dial ",
+        " check ",
+        " get ",
+        " look ",
+        " type ",
+        " put ",
+        " ask ",
+        " show ",
+        " tell "
+    )
+
+    private val APP_ALIASES = linkedMapOf(
+        "whatsapp" to "com.whatsapp",
+        "youtube" to "com.google.android.youtube",
+        "yt" to "com.google.android.youtube",
+        "district" to "com.application.zomato.district",
+        "zomato" to "com.application.zomato",
+        "swiggy" to "in.swiggy.android",
+        "blinkit" to "com.grofers.customerapp",
+        "zepto" to "com.zeptoconsumerapp",
+        "uber" to "com.ubercab",
+        "ola" to "com.olacabs.customer",
+        "rapido" to "com.rapido.passenger",
+        "maps" to "com.google.android.apps.maps",
+        "spotify" to "com.spotify.music",
+        "instagram" to "com.instagram.android",
+        "chrome" to "com.android.chrome",
+        "settings" to "com.android.settings",
+        "gmail" to "com.google.android.gm"
     )
 
     fun parseCommand(utterance: String): FastCommand? {
@@ -158,9 +191,13 @@ object LocalFastRouter {
                 return null
             }
             val appQuery = m.groupValues[1].trim()
-            if (appQuery.isNotEmpty()) {
-                return FastCommand.OpenApp(appQuery)
+            if (appQuery.isEmpty() || appQuery.contains(',')) {
+                return null
             }
+            if (appQuery.split(Regex("\\s+")).size > 3) {
+                return null
+            }
+            return FastCommand.OpenApp(appQuery)
         }
 
         return null
@@ -169,10 +206,7 @@ object LocalFastRouter {
     fun tryRoute(context: Context, utterance: String): FastRoute {
         val cmd = parseCommand(utterance) ?: return FastRoute.NotMatched
         return when (cmd) {
-            is FastCommand.OpenApp -> {
-                val (ok, msg) = InProcessDeviceBridge.openApp(context, cmd.appQuery)
-                if (ok) FastRoute.Handled(msg) else FastRoute.NotMatched
-            }
+            is FastCommand.OpenApp -> openAppExact(context, cmd.appQuery)
             is FastCommand.Torch -> setTorch(context, cmd.enabled)
             is FastCommand.Volume -> adjustVolume(context, cmd.direction)
             is FastCommand.Alarm -> setAlarm(context, cmd)
@@ -180,6 +214,42 @@ object LocalFastRouter {
             is FastCommand.Navigate -> navigate(context, cmd.destination)
             is FastCommand.Dial -> dial(context, cmd.target)
         }
+    }
+
+    private fun openAppExact(context: Context, appQuery: String): FastRoute {
+        val pm = context.packageManager
+        val q = appQuery.trim()
+        val ql = q.lowercase(Locale.ROOT)
+        val targetPkg = when {
+            q.contains('.') && pm.getLaunchIntentForPackage(q) != null -> q
+            APP_ALIASES.containsKey(ql) -> APP_ALIASES[ql]
+            else -> findExactInstalledPackageByLabel(context, ql)
+        } ?: return FastRoute.NotMatched
+
+        val launch = pm.getLaunchIntentForPackage(targetPkg)?.apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        } ?: return FastRoute.NotMatched
+
+        return runCatching {
+            context.startActivity(launch)
+            FastRoute.Handled("Opened $targetPkg")
+        }.getOrElse { FastRoute.NotMatched }
+    }
+
+    private fun findExactInstalledPackageByLabel(context: Context, queryLower: String): String? {
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val apps = runCatching { pm.queryIntentActivities(intent, 0) }.getOrElse { emptyList() }
+        for (ri in apps) {
+            val label = runCatching { ri.loadLabel(pm)?.toString().orEmpty() }
+                .getOrDefault("")
+                .trim()
+                .lowercase(Locale.ROOT)
+            if (label == queryLower) {
+                return ri.activityInfo?.packageName
+            }
+        }
+        return null
     }
 
     private fun setTorch(context: Context, enabled: Boolean): FastRoute {

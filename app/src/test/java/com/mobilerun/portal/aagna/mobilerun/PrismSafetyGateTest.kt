@@ -1,6 +1,7 @@
 package com.mobilerun.portal.aagna.mobilerun
 
 import org.json.JSONObject
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -45,6 +46,7 @@ class PrismSafetyGateTest {
             context = "User asked to send money",
         )
 
+        assertEquals("sarvam-prism", payload.getString("model"))
         assertTrue(payload.has("state"))
         assertTrue(payload.has("questions"))
 
@@ -58,6 +60,10 @@ class PrismSafetyGateTest {
         }
         assertTrue("Expected 'noul' question in payload", types.contains("noul"))
         assertTrue("Expected 'choice' question in payload", types.contains("choice"))
+
+        val actionCategory = questions.getJSONObject("action_category")
+        assertTrue("Expected 'criteria' JSONObject on action_category", actionCategory.optJSONObject("criteria") != null)
+        assertFalse("action_category must NOT use 'options'", actionCategory.has("options"))
 
         for (forbidden in PrismSafetyGate.FORBIDDEN_KEYS) {
             assertFalse("Payload must not contain forbidden key: $forbidden", payload.has(forbidden))
