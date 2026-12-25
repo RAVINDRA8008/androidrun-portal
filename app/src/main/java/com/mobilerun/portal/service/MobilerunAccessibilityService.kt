@@ -24,6 +24,7 @@ import com.mobilerun.portal.model.PhoneState
 import com.mobilerun.portal.api.ApiHandler
 import com.mobilerun.portal.core.AccessibilityTraversalGuard
 import com.mobilerun.portal.core.AccessibilityRootResolver
+import com.mobilerun.portal.core.PaymentAppShield
 import com.mobilerun.portal.core.StateRepository
 import com.mobilerun.portal.config.ConfigManager
 import com.mobilerun.portal.input.MobilerunKeyboardIME
@@ -323,9 +324,37 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
         connectedState.value = true
     }
 
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == PaymentAppShield.ACTION_PAUSE_FOR_PAYMENT) {
+            try {
+                overlayManager.hideOverlay()
+            } catch (_: Exception) {}
+            PaymentAppShield.showPausedForPaymentNotification(this)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                disableSelf()
+            }
+            return START_NOT_STICKY
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         val eventPackage = event?.packageName?.toString() ?: ""
         val eventClassName = event?.className?.toString() ?: ""
+
+        // Payment & Banking App Shield: hide overlay immediately & never read UI trees.
+        if (PaymentAppShield.isProtectedApp(eventPackage, eventClassName)) {
+            try {
+                overlayManager.hideOverlay()
+            } catch (_: Exception) {}
+            val pauseIntent = Intent(this, MobilerunAccessibilityService::class.java).apply {
+                action = PaymentAppShield.ACTION_PAUSE_FOR_PAYMENT
+            }
+            PaymentAppShield.showShieldActiveNotification(this, eventPackage, pauseIntent)
+            return
+        } else if (eventPackage.isNotEmpty() && eventPackage != packageName && eventPackage != "com.android.systemui") {
+            PaymentAppShield.clearActiveNotification(this)
+        }
 
         // Detect package changes
         if (eventPackage.isNotEmpty() && eventPackage != currentPackageName && currentPackageName.isNotEmpty()) {
