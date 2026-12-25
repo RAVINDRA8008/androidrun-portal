@@ -1,7 +1,17 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.jetbrains.kotlin.android)
 }
+
+val localProps = Properties().apply {
+    val f = rootProject.file("local.properties")
+    if (f.exists()) f.inputStream().use { load(it) }
+}
+val defaultSarvamApiKey = (localProps.getProperty("SARVAM_API_KEY") ?: System.getenv("SARVAM_API_KEY") ?: "")
+    .replace("\\", "\\\\")
+    .replace("\"", "\\\"")
 
 android {
     namespace = "com.mobilerun.portal"
@@ -24,6 +34,11 @@ android {
             "String",
             "UPDATE_FEED_URL",
             "\"${updateFeedUrl.replace("\\", "\\\\").replace("\"", "\\\"")}\"",
+        )
+        buildConfigField(
+            "String",
+            "DEFAULT_SARVAM_API_KEY",
+            "\"$defaultSarvamApiKey\"",
         )
     }
 
