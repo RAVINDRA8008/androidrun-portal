@@ -141,7 +141,8 @@ class MobileRunLoop(
                             recentActions = recentActions,
                             lastStep = lastStep,
                             appCard = subAppCard,
-                            recoveryHint = recoveryHint
+                            recoveryHint = recoveryHint,
+                            overallGoal = goal
                         )
                     } catch (e: IllegalArgumentException) {
                         lastFailure = "Executor failed: ${e.message}"

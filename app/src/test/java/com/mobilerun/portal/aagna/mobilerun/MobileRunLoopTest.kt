@@ -205,6 +205,7 @@ class MobileRunLoopTest {
                 lastStep: LastStepDetail?,
                 appCard: String?,
                 recoveryHint: String?,
+                overallGoal: String,
             ): AgentAction = plannedActions[actionIdx++]
         }
 
@@ -277,6 +278,7 @@ class MobileRunLoopTest {
                 lastStep: LastStepDetail?,
                 appCard: String?,
                 recoveryHint: String?,
+                overallGoal: String,
             ): AgentAction = AgentAction.TapElement(1)
         }
         val confirmGate = stubSafetyGate(riskScore = 0.92, category = "financial_or_upi")
