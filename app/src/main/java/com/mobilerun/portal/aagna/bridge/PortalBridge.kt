@@ -343,7 +343,10 @@ class PortalBridge(private val context: Context) {
             "back" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_BACK, "back", action.name)
             "home" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_HOME, "home", action.name)
             "recents" -> performGlobalKey(AccessibilityService.GLOBAL_ACTION_RECENTS, "recents", action.name)
-            "enter", "search" -> sendKeyCode(KeyEvent.KEYCODE_ENTER, action.name, allowImeEnterFallback = true)
+            "enter", "search" -> sendEnterOrSearchAction(
+                actionName = action.name,
+                preferSearchAction = key == "search"
+            )
             "tab" -> sendKeyCode(KeyEvent.KEYCODE_TAB, action.name, allowImeEnterFallback = false)
             "space" -> sendKeyCode(KeyEvent.KEYCODE_SPACE, action.name, allowImeEnterFallback = false)
             "delete", "backspace" -> sendKeyCode(KeyEvent.KEYCODE_DEL, action.name, allowImeEnterFallback = false)
@@ -364,6 +367,56 @@ class PortalBridge(private val context: Context) {
         } else {
             ActionResult(false, "Failed global key: $label", actionName)
         }
+    }
+
+    private fun sendEnterOrSearchAction(actionName: String, preferSearchAction: Boolean): ActionResult {
+        // Universal OS-level submit order for ALL Android apps (search bars, browsers, chat, forms):
+        // 1) AccessibilityNodeInfo.ACTION_IME_ENTER (API 30+) — invokes the app's native editor action.
+        // 2) InputConnection.performEditorAction(editorInfo.imeOptions & IME_MASK_ACTION) — sends
+        //    SEARCH/SEND/GO/DONE directly to the focused input instead of a raw KEYCODE_ENTER (66)
+        //    that search bars routinely ignore.
+        // 3) Fallback to raw KEYCODE_ENTER via IME.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val svc = MobilerunAccessibilityService.getInstance()
+            val focused = runCatching { svc?.getPhoneState()?.focusedElement }.getOrNull()
+            if (focused != null) {
+                val performed = try {
+                    runCatching {
+                        focused.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    }.getOrDefault(false)
+                } finally {
+                    runCatching { focused.recycle() }
+                }
+                if (performed) {
+                    return ActionResult(true, "Submitted IME action via Accessibility", actionName)
+                }
+            }
+        }
+
+        val ime = MobilerunKeyboardIME.getInstance()
+        if (ime != null && ime.hasInputConnection()) {
+            val ic = runCatching { ime.currentInputConnection }.getOrNull()
+            if (ic != null) {
+                val rawAction = runCatching {
+                    ime.currentInputEditorInfo?.imeOptions?.and(android.view.inputmethod.EditorInfo.IME_MASK_ACTION) ?: 0
+                }.getOrDefault(0)
+                val editorAction = when {
+                    rawAction == android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH ||
+                        rawAction == android.view.inputmethod.EditorInfo.IME_ACTION_SEND ||
+                        rawAction == android.view.inputmethod.EditorInfo.IME_ACTION_GO ||
+                        rawAction == android.view.inputmethod.EditorInfo.IME_ACTION_NEXT ||
+                        rawAction == android.view.inputmethod.EditorInfo.IME_ACTION_DONE -> rawAction
+                    preferSearchAction -> android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                    else -> android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
+                }
+                val actionOk = runCatching { ic.performEditorAction(editorAction) }.getOrDefault(false)
+                if (actionOk) {
+                    return ActionResult(true, "Submitted IME editor action ($editorAction)", actionName)
+                }
+            }
+        }
+
+        return sendKeyCode(KeyEvent.KEYCODE_ENTER, actionName, allowImeEnterFallback = false)
     }
 
     private fun sendKeyCode(keyCode: Int, actionName: String, allowImeEnterFallback: Boolean): ActionResult {
