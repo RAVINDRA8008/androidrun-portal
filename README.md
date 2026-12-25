@@ -10,13 +10,6 @@
 
 <div align="center">
 
-[![GitHub stars](https://img.shields.io/github/stars/droidrun/mobilerun-portal?style=social)](https://github.com/droidrun/mobilerun-portal/stargazers)
-[![Discord](https://img.shields.io/discord/1360219330318696488?color=7289DA&label=Discord&logo=discord&logoColor=white)](https://discord.gg/ZZbKEZZkwK)
-[![Documentation](https://img.shields.io/badge/Documentation-📕-blue)](https://docs.droidrun.ai)
-[![Twitter Follow](https://img.shields.io/twitter/follow/mobilerun_ai?style=social)](https://x.com/mobilerun_ai)
-[![Get it on GitHub](https://img.shields.io/badge/Get%20it%20on-GitHub-181717?logo=github&logoColor=white)](https://github.com/droidrun/mobilerun-portal/releases)
-
-<img src="./static/mobilerun-demo.gif" alt="Mobilerun automating a phone with natural language" width="320">
 
 </div>
 
