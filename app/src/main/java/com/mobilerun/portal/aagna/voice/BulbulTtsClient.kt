@@ -205,6 +205,7 @@ class BulbulTtsClient(
                 )
                 webSocket.send(textJson.toString())
                 webSocket.send("""{"type":"flush"}""")
+                android.util.Log.i("AagnaTts", "TTS started model=$model speaker=$speaker len=${text.length}")
 
                 startPing(webSocket, utteranceEpoch)
             }
@@ -234,6 +235,7 @@ class BulbulTtsClient(
                 }
 
                 if (type == "error" || event == "error") {
+                    android.util.Log.e("AagnaTts", "TTS server error: ${obj.toString().take(240)}")
                     cancelPing(utteranceEpoch)
                     finishUtterance(emitFadeTail = false)
                     runCatching { webSocket.close(WS_NORMAL_CLOSE, "server_error") }

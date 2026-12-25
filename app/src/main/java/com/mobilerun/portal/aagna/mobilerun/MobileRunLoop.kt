@@ -217,7 +217,20 @@ class MobileRunLoop(
                         return LoopResult(false, "Cancelled by user", stepsExecuted, "cancelled")
                     }
 
-                    val result = driver.execute(action)
+                    val alreadyOpen = action is AgentAction.StartApp && (
+                        beforeObs.packageName.equals(action.appId, ignoreCase = true) ||
+                            beforeObs.appName.equals(action.appId, ignoreCase = true) ||
+                            (action.appId.length >= 4 && beforeObs.packageName.contains(action.appId, ignoreCase = true))
+                        )
+                    val result = if (alreadyOpen) {
+                        ActionResult(
+                            success = false,
+                            message = "${beforeObs.appName.ifBlank { beforeObs.packageName }} is ALREADY open in foreground. Do NOT call start_app again; tap/type on the screen elements now.",
+                            actionName = action.name
+                        )
+                    } else {
+                        driver.execute(action)
+                    }
                     stepsExecuted++
                     callbacks?.onStep(stepsExecuted, subgoal, action, result)
 

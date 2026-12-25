@@ -90,12 +90,19 @@ class PortalBridge(private val context: Context) {
             val snap = runCatching {
                 val node = el.nodeInfo
                 val isPassword = runCatching { node.isPassword }.getOrDefault(false)
+                val rawNodeText = runCatching { node.text?.toString().orEmpty() }.getOrDefault("")
                 val contentDesc = runCatching { node.contentDescription?.toString().orEmpty() }.getOrDefault("")
                 val nodePkg = runCatching { node.packageName?.toString().orEmpty() }.getOrDefault("")
                 val resId = runCatching { node.viewIdResourceName.orEmpty() }.getOrDefault("")
                 val isClickable = runCatching { node.isClickable }.getOrDefault(false)
                 val isEditable = runCatching { node.isEditable }.getOrDefault(false)
                 val tappable = isClickable || isEditable || el.clickableIndex >= 0
+                val hasMeaningfulLabel = rawNodeText.isNotBlank() || contentDesc.isNotBlank()
+                // Drop unlabeled, non-interactive layout wrappers (FrameLayout/ViewGroup noise)
+                // that drown out real buttons/inputs in YouTube/WhatsApp/Swiggy trees.
+                if (!tappable && !hasMeaningfulLabel && !isPassword) {
+                    return@runCatching null
+                }
                 val effectiveClickableIndex = if (el.clickableIndex >= 0) {
                     el.clickableIndex
                 } else if (tappable) {
@@ -108,7 +115,7 @@ class PortalBridge(private val context: Context) {
                     index = index,
                     className = el.className,
                     resourceId = resId,
-                    text = el.text,
+                    text = rawNodeText,
                     contentDescription = contentDesc,
                     packageName = nodePkg,
                     left = rect.left,
@@ -128,8 +135,21 @@ class PortalBridge(private val context: Context) {
         }
 
         val filtered = PortalBridgeFormatter.filterElements(snapshots, context.packageName)
+            .let { list ->
+                if (list.size > MAX_PROMPT_ELEMENTS) {
+                    // Prioritize labeled/editable elements first while preserving top-to-bottom order.
+                    list.filter { it.editable || it.displayLabel.isNotBlank() || it.resourceId.isNotBlank() }
+                        .take(MAX_PROMPT_ELEMENTS)
+                } else {
+                    list
+                }
+            }
         val tapTargets = PortalBridgeFormatter.buildTapTargets(filtered)
         lastTapTargets = tapTargets
+        android.util.Log.i(
+            "AagnaBridge",
+            "pkg=$pkg kb=$keyboardVisible flat=${flatNodes.size} kept=${filtered.size} taps=${tapTargets.size}"
+        )
 
         val formattedText = PortalBridgeFormatter.formatPhoneState(
             appName = appName,
@@ -188,9 +208,11 @@ class PortalBridge(private val context: Context) {
             ?: return ActionResult(false, "Unknown element index: ${action.index}", action.name)
         val ok = GestureController.tap(target.centerX, target.centerY)
         return if (ok) {
+            val labelHint = target.displayLabel.take(40).ifBlank { target.resourceId.substringAfterLast('/') }
+            val labelPart = if (labelHint.isNotBlank()) " '$labelHint'" else ""
             ActionResult(
                 success = true,
-                message = "Tapped element ${action.index} at (${target.centerX}, ${target.centerY})",
+                message = "Tapped element ${action.index}$labelPart at (${target.centerX}, ${target.centerY})",
                 actionName = action.name
             )
         } else {
@@ -514,5 +536,6 @@ class PortalBridge(private val context: Context) {
         private const val MIN_SWIPE_DURATION_MS = 10
         private const val MAX_SWIPE_DURATION_MS = 5000
         private const val WAIT_DURATION_MS = 1000L
+        private const val MAX_PROMPT_ELEMENTS = 60
     }
 }
