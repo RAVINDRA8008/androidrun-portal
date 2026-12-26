@@ -264,7 +264,7 @@ class MobilerunAccessibilityService : AccessibilityService(), ConfigManager.Conf
             { packageManager },
             {
                 try {
-                    packageManager.getPackageInfo(packageName, 0).versionName
+                    packageManager.getPackageInfo(packageName, 0).versionName ?: "unknown"
                 } catch (e: Exception) {
                     "unknown"
                 }

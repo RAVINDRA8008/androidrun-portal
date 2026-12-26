@@ -85,6 +85,7 @@ open class SarvamExecutorClient(
                 "Element indices are STRICTLY 1-based (1, 2, 3...). Never output index 0 and never pick '-' rows. " +
                 "For common apps (YouTube, WhatsApp, Gmail, Swiggy, Zomato, Maps, Chrome, Settings), call `start_app` directly — do NOT call `list_apps` first. " +
                 "If the current subgoal is only to open an app and that app is already in the foreground (`App:`), call `complete(true, ...)` immediately. " +
+                "When results already match a query, do not reopen search. Compare visible items, use swipe to see more results, and open the most promising match. Never retype an existing query. Check the previous outcome. " +
                 "When the keyboard is visible or a search/text field is focused and text must be entered for the goal, call `type(text, clear=true)` immediately, then `key(\"search\")` — never tap random elements instead of typing and never append onto old search text. " +
                 "Prefer `tap_element` with a numbered index from the screen tree whenever tapping. " +
                 "Call `complete` as soon as the subgoal is clearly satisfied or cannot be completed."

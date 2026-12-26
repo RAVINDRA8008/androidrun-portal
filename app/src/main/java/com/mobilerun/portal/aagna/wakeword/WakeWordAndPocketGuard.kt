@@ -25,6 +25,7 @@ import java.util.Locale
 class WakeWordAndPocketGuard(
     private val context: Context,
     private val onWakeWordDetected: (fullTranscript: String, trailingCommand: String) -> Unit,
+    private val onUtterance: (String) -> Boolean = { false },
     private val onSuppressionChanged: ((suppressed: Boolean) -> Unit)? = null
 ) {
 
@@ -72,6 +73,12 @@ class WakeWordAndPocketGuard(
 
     private var speechRecognizer: SpeechRecognizer? = null
     private var isListening = false
+    private var speaking = false
+
+    fun setSpeaking(value: Boolean) {
+        speaking = value
+        if (value) stopRecognizerInternal() else scheduleRestart()
+    }
     private var errorBackoffIndex = 0
     private var lastWakeWordAtMs = 0L
 
@@ -144,9 +151,8 @@ class WakeWordAndPocketGuard(
             scheduleRestart()
         }
 
-        override fun onPartialResults(partialResults: Bundle?) {
-            handleMatches(partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION))
-        }
+        // A partial match can consume the debounce window before the full goal arrives.
+        override fun onPartialResults(partialResults: Bundle?) = Unit
 
         override fun onEvent(eventType: Int, params: Bundle?) = Unit
     }
@@ -203,7 +209,8 @@ class WakeWordAndPocketGuard(
     fun isRunning(): Boolean = running
 
     private fun handleMatches(candidates: ArrayList<String>?) {
-        if (!running || suppressed || candidates.isNullOrEmpty()) return
+        if (!running || suppressed || speaking || candidates.isNullOrEmpty()) return
+        if (onUtterance(candidates.first())) return
         val now = SystemClock.elapsedRealtime()
         if (now - lastWakeWordAtMs < WAKE_DEBOUNCE_MS) return
         for (candidate in candidates) {
@@ -262,7 +269,7 @@ class WakeWordAndPocketGuard(
     }
 
     private fun startRecognizerInternal() {
-        if (!running || suppressed || isListening) return
+        if (!running || suppressed || speaking || isListening) return
         val recognizer = ensureRecognizer() ?: return
         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
             putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)

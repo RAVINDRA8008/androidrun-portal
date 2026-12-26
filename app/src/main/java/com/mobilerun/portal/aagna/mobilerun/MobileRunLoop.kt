@@ -48,6 +48,15 @@ class MobileRunLoop(
     fun run(goal: String): LoopResult {
         stuckPolicy.reset()
         var stepsExecuted = 0
+        val ordered = goal.split(Regex("""(?i)\s+(?:and then|then)\s+"""))
+        var verifiedChanges = 0
+        fun missingEvidence() = ordered.size > 1 && verifiedChanges < ordered.size
+        fun evidenceHint() = "Only $verifiedChanges verified actions for ${ordered.size} ordered steps. Plan remaining actions. The command screen is not proof of completion."
+        var lastPlanStep = -1
+        var idlePlans = 0
+        var unverified: String? = null
+        val dispatched = mutableSetOf<Pair<String, AgentAction>>()
+        val routes = RouteMemory()
         val completedSubgoals = ArrayList<String>()
         var lastFailure: String? = null
         var lastCompleteMessage = ""
@@ -71,6 +80,12 @@ class MobileRunLoop(
                 return LoopResult(false, "Cancelled by user", stepsExecuted, "cancelled")
             }
 
+            // Executor errors and complete(false) do not consume device steps.
+            idlePlans = if (lastPlanStep == stepsExecuted) idlePlans + 1 else 0
+            lastPlanStep = stepsExecuted
+            if (idlePlans >= 3) {
+                return LoopResult(false, lastFailure ?: "No progress after three plans", stepsExecuted, "no_progress")
+            }
             val plan = pendingPlan ?: run {
                 callbacks?.onStatus("Planning next steps...")
                 val appCard = appCards?.getGuideForPackage(obs.packageName)
@@ -85,7 +100,15 @@ class MobileRunLoop(
             pendingPlan = null
             lastFailure = null
 
+            if (cancelled.get()) return LoopResult(false, "Stopped", stepsExecuted, "cancelled")
             if (plan.isComplete) {
+                if (plan.success && missingEvidence()) {
+                    lastFailure = evidenceHint()
+                    callbacks?.onStatus(lastFailure)
+                    if (stepsExecuted == 0) pendingPlan = ManagerPlan(ordered, lastFailure)
+                    continue
+                }
+                if (plan.success && unverified != null) return LoopResult(false, unverified, stepsExecuted, "unverified")
                 return LoopResult(
                     success = plan.success,
                     message = plan.completeMessage,
@@ -94,7 +117,13 @@ class MobileRunLoop(
                 )
             }
 
-            val subgoals = if (plan.subgoals.isEmpty()) listOf(goal) else plan.subgoals
+            val subgoals = plan.subgoals.ifEmpty { listOf(goal) }
+                .map { it.trim() }.distinctBy { it.lowercase() }
+                .filterNot { next -> completedSubgoals.any { it.equals(next, ignoreCase = true) } }
+            if (subgoals.isEmpty()) {
+                lastFailure = "Only completed steps were proposed. Verify the goal or give remaining steps."
+                continue
+            }
             var needsReplan = false
 
             for (subgoal in subgoals) {
@@ -132,12 +161,16 @@ class MobileRunLoop(
                     }
                     obs = beforeObs
 
+                    val excluded = routes.excluded(beforeObs)
+                    if (excluded.isNotEmpty()) {
+                        recoveryHint = "These controls returned to an earlier screen or failed: $excluded. Do not select them by index or coordinates. Inspect current results, scroll for new content or choose a different route."
+                    }
                     val subAppCard = appCards?.getGuideForPackage(beforeObs.packageName)
                     val action = try {
                         executor.selectAction(
                             subgoal = subgoal,
                             wrappedScreenTree = beforeObs.wrappedPromptText,
-                            validTapIndices = beforeObs.tapTargets.keys,
+                            validTapIndices = beforeObs.tapTargets.keys - excluded,
                             recentActions = recentActions,
                             lastStep = lastStep,
                             appCard = subAppCard,
@@ -151,7 +184,15 @@ class MobileRunLoop(
                     }
 
                     if (action is AgentAction.Complete) {
-                        if (action.success) {
+                        if (action.success && ordered.size > 1 && verifiedChanges == 0) {
+                            lastFailure = evidenceHint()
+                            needsReplan = true
+                            break
+                        }
+                        if (action.success && unverified != null) {
+                            lastFailure = unverified
+                            needsReplan = true
+                        } else if (action.success) {
                             completedSubgoals.add(subgoal)
                             if (action.message.isNotBlank()) {
                                 lastCompleteMessage = action.message
@@ -164,16 +205,38 @@ class MobileRunLoop(
                         break
                     }
 
-                    val actionSummary = summarizeAction(action)
+                    val target = ActionRisk.target(action, beforeObs)
+                    val label = target?.displayLabel?.take(60).orEmpty()
+                    val review = if (target?.resourceId?.endsWith("/send") == true) {
+                        beforeObs.elements.filter { !it.isPassword && it.resourceId.substringAfterLast('/') in
+                            setOf("conversation_contact_name", "conversation_title", "entry") }
+                            .joinToString(" • ") { it.displayLabel }.take(200)
+                    } else ""
+                    val actionSummary = summarizeAction(action) + if (label.isBlank()) "" else " • $label"
 
+                    val dispatchKey = beforeObs.fingerprint.digest to action
+                    if (dispatchKey in dispatched || routes.blocked(beforeObs, action)) {
+                        val hint = "Already performed $actionSummary here. Check the result or choose another action."
+                        if (recoveryHint == hint) {
+                            lastFailure = hint
+                            needsReplan = true
+                            break
+                        }
+                        recoveryHint = hint
+                        callbacks?.onStatus(hint)
+                        sleeper(INTERACTION_SETTLE_MS)
+                        continue
+                    }
+
+                    var approved = false
                     if (requiresSafetyCheck(action)) {
-                        val decision = safetyGate.check(
+                        val decision = ActionRisk.local(action, beforeObs) ?: safetyGate.check(
                             state = beforeObs.formattedText,
                             actionSummary = actionSummary,
                             context = "goal=$goal; subgoal=$subgoal"
                         )
                         if (decision.requireConfirmation) {
-                            val approved = callbacks?.requestUserConfirmation(decision, actionSummary) ?: false
+                            approved = callbacks?.requestUserConfirmation(decision, "${beforeObs.appName} • $subgoal\n$actionSummary $review") ?: false
                             if (!approved) {
                                 return LoopResult(
                                     success = false,
@@ -182,34 +245,33 @@ class MobileRunLoop(
                                     stopReason = "user_denied"
                                 )
                             }
-                            // Re-observe screen after confirmation to prevent TOCTOU drift.
-                            val afterConfirmObs = driver.observeScreen()
-                                ?: return LoopResult(
-                                    success = false,
-                                    message = "Screen unavailable after user confirmation",
-                                    stepsExecuted = stepsExecuted,
-                                    stopReason = "no_screen"
-                                )
-                            if (afterConfirmObs.blockedBySecureScreen) {
-                                return LoopResult(
-                                    success = false,
-                                    message = afterConfirmObs.blockReason ?: "Protected screen blocked",
-                                    stepsExecuted = stepsExecuted,
-                                    stopReason = "secure_screen"
-                                )
+                        }
+                    }
+
+                    // Model calls can outlive the screen and the index-to-target mapping.
+                    if (action !is AgentAction.Wait && action !is AgentAction.ListApps) {
+                        if (approved) {
+                            // Allow the user to close the notification shade. Never act on System UI.
+                            for (poll in 1..20) {
+                                if (cancelled.get()) return LoopResult(false, "Stopped", stepsExecuted, "cancelled")
+                                sleeper(200)
+                                if (driver.observeScreen()?.packageName != "com.android.systemui") break
                             }
-                            if (!PrismSafetyGate.verifyFingerprintUnchanged(
-                                    beforeObs.fingerprint.digest,
-                                    afterConfirmObs.fingerprint.digest
-                                )
-                            ) {
-                                return LoopResult(
-                                    success = false,
-                                    message = "Screen changed while waiting for confirmation; aborting action",
-                                    stepsExecuted = stepsExecuted,
-                                    stopReason = "screen_changed_during_confirm"
-                                )
+                        }
+                        val current = driver.observeScreen()
+                            ?: return LoopResult(false, "Screen unavailable", stepsExecuted, "no_screen")
+                        if (current.blockedBySecureScreen) {
+                            return LoopResult(false, "Protected screen blocked", stepsExecuted, "secure_screen")
+                        }
+                        if (!ScreenContinuity.sameTarget(action, beforeObs, current)) {
+                            callbacks?.onStatus("Target changed • ${beforeObs.packageName} → ${current.packageName}")
+                            if (approved) {
+                                return LoopResult(false, "Screen changed during confirmation",
+                                    stepsExecuted, "screen_changed_during_confirm")
                             }
+                            obs = current
+                            recoveryHint = "Screen changed before execution. Choose again from the current screen."
+                            continue
                         }
                     }
 
@@ -219,10 +281,9 @@ class MobileRunLoop(
 
                     val alreadyOpen = action is AgentAction.StartApp && (
                         beforeObs.packageName.equals(action.appId, ignoreCase = true) ||
-                            beforeObs.appName.equals(action.appId, ignoreCase = true) ||
-                            (action.appId.length >= 4 && beforeObs.packageName.contains(action.appId, ignoreCase = true))
+                            beforeObs.appName.equals(action.appId, ignoreCase = true)
                         )
-                    val result = if (alreadyOpen) {
+                    val dispatch = if (alreadyOpen) {
                         ActionResult(
                             success = false,
                             message = "${beforeObs.appName.ifBlank { beforeObs.packageName }} is ALREADY open in foreground. Do NOT call start_app again; tap/type on the screen elements now.",
@@ -232,20 +293,22 @@ class MobileRunLoop(
                         driver.execute(action)
                     }
                     stepsExecuted++
-                    callbacks?.onStep(stepsExecuted, subgoal, action, result)
-
-                    val afterObs = waitAndObserveAfterAction(action, beforeObs)
-                    if (afterObs?.blockedBySecureScreen == true) {
-                        return LoopResult(
-                            success = false,
-                            message = afterObs.blockReason ?: "Protected screen blocked",
-                            stepsExecuted = stepsExecuted,
-                            stopReason = "secure_screen"
-                        )
+                    if (dispatch.requiresUserHandoff) return LoopResult(false, dispatch.message, stepsExecuted, "handoff")
+                    if (dispatch.success && action !is AgentAction.Wait && action !is AgentAction.ListApps &&
+                        action !is AgentAction.Swipe) dispatched.add(dispatchKey)
+                    val afterObs = ActionVerification.observe(driver, action, dispatch, beforeObs, cancelled, sleeper)
+                        ?: return LoopResult(false, "Screen unavailable or cancelled", stepsExecuted, "no_screen")
+                    if (afterObs.blockedBySecureScreen) return LoopResult(false, "Protected screen", stepsExecuted, "secure_screen")
+                    val verified = ActionVerification.matches(action, dispatch, beforeObs, afterObs)
+                    val result = if (dispatch.success && !verified) dispatch.copy(success = false,
+                        message = "No evidence of success for $actionSummary. Inspect the screen before continuing.") else dispatch
+                    if (action !is AgentAction.Wait && action !is AgentAction.ListApps) {
+                        if (verified) verifiedChanges++
+                        unverified = if (verified || alreadyOpen) null else result.message
                     }
-
-                    val screenChanged = afterObs != null &&
-                        afterObs.fingerprint.digest != beforeObs.fingerprint.digest
+                    callbacks?.onStep(stepsExecuted, subgoal, action, result)
+                    if (approved && !verified) return LoopResult(false, result.message, stepsExecuted, "unverified")
+                    val screenChanged = ActionVerification.changed(beforeObs, afterObs)
                     val resultSummary = if (result.success) result.message else "FAILED: ${result.message}"
 
                     recentActions.add(
@@ -258,27 +321,27 @@ class MobileRunLoop(
                     )
                     lastStep = LastStepDetail(
                         beforeApp = beforeObs.packageName,
-                        afterApp = afterObs?.packageName ?: beforeObs.packageName,
+                        afterApp = afterObs.packageName,
                         beforeFocus = beforeObs.focusedText,
-                        afterFocus = afterObs?.focusedText ?: beforeObs.focusedText,
+                        afterFocus = afterObs.focusedText,
                         beforeKeyboard = beforeObs.keyboardVisible,
-                        afterKeyboard = afterObs?.keyboardVisible ?: beforeObs.keyboardVisible,
+                        afterKeyboard = afterObs.keyboardVisible,
                         screenChanged = screenChanged,
                         actionSummary = actionSummary,
                         resultMessage = resultSummary
                     )
 
-                    if (afterObs != null) {
-                        obs = afterObs
-                    }
+                    obs = afterObs
 
+                    val returned = routes.record(beforeObs, action, afterObs, verified)
+                    if (returned) callbacks?.onStatus("Returned to earlier screen. Excluding the previous route.")
                     val recovery = stuckPolicy.recordStep(
                         action = action,
                         screenChanged = screenChanged,
                         fingerprintDigest = obs.fingerprint.digest
                     )
                     when (recovery.status) {
-                        RecoveryStatus.OK -> recoveryHint = null
+                        RecoveryStatus.OK -> recoveryHint = unverified
                         RecoveryStatus.WARN -> recoveryHint = recovery.guidance
                         RecoveryStatus.STOP -> {
                             return LoopResult(
@@ -310,6 +373,10 @@ class MobileRunLoop(
                     appCard = verifyAppCard
                 )
                 if (verifyPlan.isComplete) {
+                    if (verifyPlan.success && missingEvidence()) {
+                        lastFailure = evidenceHint()
+                        continue
+                    }
                     return LoopResult(
                         success = verifyPlan.success,
                         message = verifyPlan.completeMessage.ifBlank {
@@ -319,17 +386,7 @@ class MobileRunLoop(
                         stopReason = "completed"
                     )
                 }
-                val hasNewSubgoals = verifyPlan.subgoals.any { it !in completedSubgoals }
-                if (hasNewSubgoals && stepsExecuted < PLANNING_MAX_STEPS) {
-                    pendingPlan = verifyPlan
-                    continue
-                }
-                return LoopResult(
-                    success = true,
-                    message = lastCompleteMessage.ifBlank { "Completed all subgoals" },
-                    stepsExecuted = stepsExecuted,
-                    stopReason = "completed"
-                )
+                pendingPlan = verifyPlan
             }
         }
 
@@ -341,51 +398,13 @@ class MobileRunLoop(
         )
     }
 
-    private fun waitAndObserveAfterAction(
-        action: AgentAction,
-        beforeObs: ScreenObservation
-    ): ScreenObservation? {
-        return when (action) {
-            is AgentAction.StartApp,
-            is AgentAction.OpenDeepLink -> {
-                var elapsed = 0L
-                var latest: ScreenObservation? = null
-                while (elapsed < APP_LAUNCH_TIMEOUT_MS) {
-                    sleeper(APP_LAUNCH_POLL_MS)
-                    elapsed += APP_LAUNCH_POLL_MS
-                    val obs = driver.observeScreen()
-                    latest = obs
-                    if (obs == null || obs.blockedBySecureScreen) return obs
-                    if (obs.packageName != beforeObs.packageName) return obs
-                }
-                latest
-            }
-            is AgentAction.Swipe -> {
-                val waitMs = (action.durationMs.coerceIn(10, 5000) + SWIPE_EXTRA_SETTLE_MS).toLong()
-                sleeper(waitMs)
-                driver.observeScreen()
-            }
-            is AgentAction.Tap,
-            is AgentAction.TapElement,
-            is AgentAction.Key,
-            is AgentAction.Type,
-            is AgentAction.StopApp -> {
-                sleeper(INTERACTION_SETTLE_MS)
-                driver.observeScreen()
-            }
-            is AgentAction.Wait,
-            is AgentAction.ListApps,
-            is AgentAction.Complete -> driver.observeScreen()
-        }
-    }
-
     private fun requiresSafetyCheck(action: AgentAction): Boolean = when (action) {
         is AgentAction.TapElement,
         is AgentAction.Tap,
         is AgentAction.Type,
         is AgentAction.OpenDeepLink,
         is AgentAction.StopApp -> true
-        is AgentAction.Key -> action.nameOrCode.trim().lowercase() in setOf("enter", "search", "66")
+        is AgentAction.Key -> action.nameOrCode.trim().lowercase() !in setOf("home", "back", "recents")
         is AgentAction.Swipe,
         is AgentAction.StartApp,
         is AgentAction.Wait,
@@ -410,9 +429,6 @@ class MobileRunLoop(
     companion object {
         const val PLANNING_MAX_STEPS = 40
         const val SUBGOAL_STEPS = 10
-        private const val APP_LAUNCH_POLL_MS = 250L
-        private const val APP_LAUNCH_TIMEOUT_MS = 2000L
-        private const val SWIPE_EXTRA_SETTLE_MS = 250
         private const val INTERACTION_SETTLE_MS = 500L
     }
 }

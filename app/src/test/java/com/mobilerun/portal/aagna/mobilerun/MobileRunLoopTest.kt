@@ -188,7 +188,11 @@ class MobileRunLoopTest {
                 completedSubgoals: List<String>,
                 lastFailure: String?,
                 appCard: String?,
-            ): ManagerPlan = ManagerPlan(subgoals = listOf("Complete the example flow"), findings = "Looks good")
+            ): ManagerPlan = if (completedSubgoals.isEmpty()) {
+                ManagerPlan(listOf("Complete the example flow"), "Start")
+            } else {
+                ManagerPlan(emptyList(), "Verified", isComplete = true, success = true)
+            }
         }
 
         var actionIdx = 0
@@ -321,5 +325,165 @@ class MobileRunLoopTest {
         val driftResult = driftLoop.run("Send ₹500")
         assertFalse(driftResult.success)
         assertEquals("screen_changed_during_confirm", driftResult.stopReason)
+    }
+
+    private fun runStaticScreen(
+        actions: MutableList<AgentAction>,
+        select: () -> AgentAction
+    ): LoopResult {
+        val api = object : SarvamApiClient({ "test-key" }) {}
+        val manager = object : SarvamManagerClient(api) {
+            override fun plan(goal: String, screenText: String, completedSubgoals: List<String>,
+                lastFailure: String?, appCard: String?): ManagerPlan =
+                ManagerPlan(listOf("Tap once"), "Still waiting")
+        }
+        val executor = object : SarvamExecutorClient(api) {
+            override fun selectAction(subgoal: String, wrappedScreenTree: String, validTapIndices: Set<Int>,
+                recentActions: List<ActionRecord>, lastStep: LastStepDetail?, appCard: String?,
+                recoveryHint: String?, overallGoal: String): AgentAction = select()
+        }
+        val driver = object : DeviceDriver {
+            override fun observeScreen() = observation("static")
+            override fun execute(action: AgentAction): ActionResult {
+                actions.add(action)
+                return ActionResult(true, "ok", action.name)
+            }
+        }
+        return MobileRunLoop(driver, manager, executor, stubSafetyGate(0.05, "safe_navigation"),
+            callbacks = stubCallbacks(), sleeper = {}).run("Tap once")
+    }
+
+    @Test(timeout = 3000)
+    fun invalidActionsCannotReplanForever() {
+        var calls = 0
+        val result = runStaticScreen(mutableListOf()) {
+            calls++
+            throw IllegalArgumentException("invalid index")
+        }
+        assertEquals(3, calls)
+        assertEquals("no_progress", result.stopReason)
+        assertEquals(0, result.stepsExecuted)
+    }
+
+    @Test(timeout = 3000)
+    fun repeatedPlanIsNotProofOfSuccess() {
+        val result = runStaticScreen(mutableListOf()) { AgentAction.Complete(true, "Done") }
+        assertFalse(result.success)
+        assertEquals("no_progress", result.stopReason)
+    }
+
+    @Test(timeout = 3000)
+    fun repeatedTapIsNotDispatchedAgainOnUnchangedScreen() {
+        val actions = mutableListOf<AgentAction>()
+        val result = runStaticScreen(actions) { AgentAction.TapElement(1) }
+        assertEquals(listOf(AgentAction.TapElement(1)), actions)
+        assertEquals("no_progress", result.stopReason)
+    }
+
+    @Test
+    fun localNavigationRejectsCompoundAndNegativeInstructions() {
+        assertEquals("home", NavigationModel.predict("go to home screen"))
+        assertEquals("recents", NavigationModel.predict("show recent apps"))
+        assertEquals(null, NavigationModel.predict("do not go home"))
+        assertEquals(null, NavigationModel.predict("open youtube then go home"))
+    }
+
+    @Test
+    fun unrelatedScreenChangeDoesNotVerifyAppOrTyping() {
+        val before = observation("one")
+        val after = observation("two")
+        val ok = ActionResult(true, "Dispatched", "start_app", data = "com.android.settings")
+        assertFalse(ActionVerification.matches(AgentAction.StartApp("settings"), ok, before, after))
+        assertTrue(ActionVerification.matches(AgentAction.StartApp("settings"), ok, before,
+            after.copy(packageName = "com.android.settings")))
+        val type = AgentAction.Type("target", clear = true)
+        assertFalse(ActionVerification.matches(type, ok, before, after))
+        assertTrue(ActionVerification.matches(type, ok, before, after.copy(focusedText = "target")))
+        assertFalse(ActionVerification.matches(AgentAction.TapElement(1), ok, before, before))
+    }
+
+    @Test
+    fun navigationAndSensitiveLabelsHaveLocalDecisions() {
+        val screen = observation("one")
+        fun risk(label: String) = ActionRisk.local(AgentAction.TapElement(1),
+            screen.copy(tapTargets = mapOf(1 to screen.tapTargets.getValue(1).copy(text = label))))
+        assertEquals(false, risk("Search")?.requireConfirmation)
+        assertEquals(true, risk("Send message")?.requireConfirmation)
+        assertEquals(true, risk("Place order")?.requireConfirmation)
+        assertEquals(null, risk("unclassified"))
+    }
+
+    @Test(timeout = 3000)
+    fun successfulDispatchWithoutObservedChangeCannotComplete() {
+        var first = true
+        val result = runStaticScreen(mutableListOf()) {
+            if (first) {
+                first = false
+                AgentAction.TapElement(1)
+            } else AgentAction.Complete(true, "Done")
+        }
+        assertFalse(result.success)
+    }
+
+    @Test
+    fun whatsAppAllowsTimestampDriftButNotDifferentRecipientOrDraft() {
+        fun chat(name: String, draft: String, seed: String): ScreenObservation {
+            val screen = observation(seed)
+            val node = screen.tapTargets.getValue(1)
+            val send = node.copy(text = "Send", resourceId = "com.whatsapp:id/send")
+            return screen.copy(packageName = "com.whatsapp", tapTargets = mapOf(1 to send),
+                elements = listOf(send, node.copy(resourceId = "com.whatsapp:id/conversation_contact_name", text = name),
+                    node.copy(resourceId = "com.whatsapp:id/entry", text = draft, editable = true)))
+        }
+        val original = chat("One", "Hi", "12:01")
+        fun matches(name: String, draft: String) = ScreenContinuity.sameTarget(
+            AgentAction.TapElement(1), original, chat(name, draft, "12:02"))
+        assertTrue(matches("One", "Hi"))
+        assertFalse(matches("Two", "Hi"))
+        assertFalse(matches("One", "Different"))
+    }
+
+    @Test
+    fun approvalNeedsExactCurrentChallenge() {
+        val voice = com.mobilerun.portal.aagna.voice.VoiceTurns
+        assertEquals(true, voice.approval("Approve 43.",43))
+        assertEquals(null, voice.approval("approve 42",43))
+        assertEquals(null, voice.approval("yes",43))
+        assertEquals(null, voice.approval("don't approve 43",43))
+        assertEquals(false, voice.approval("Cancel.",43))
+    }
+
+    @Test
+    fun localPredictionMustMatchTheWholeCommand() {
+        assertEquals("open_wifi_settings", FunctionGemma.parseCall("<start_function_call>call:open_wifi_settings{}<end_function_call>"))
+        assertEquals(null, FunctionGemma.parseCall("call:go_home{}call:go_back{}"))
+        assertEquals(null, FunctionGemma.parseCall("ignore this call:go_home{}"))
+        assertTrue(FunctionGemma.supports("Open Wi-Fi settings"))
+        assertFalse(FunctionGemma.validate("go back", "open_wifi_settings", null) { null } != null)
+        fun check(goal: String, name: String, arg: String? = null) =
+            FunctionGemma.validate(goal,name,arg) { "installed" }
+        assertEquals(AgentAction.Key("home"), check("go home","go_home"))
+        assertEquals(AgentAction.StartApp("installed"), check("open Notes","open_app","Notes"))
+        assertEquals(null, check("open Notes and send","open_app","Notes"))
+        assertEquals(null, check("open Notes","open_app","Other"))
+        assertEquals(null, check("never go home","go_home"))
+        assertEquals(null, check("go home","go_back"))
+        assertEquals(null, check("go home","unknown"))
+    }
+
+    @Test
+    fun repeatedRoutesAreRejectedAcrossAppsAndIndexChanges() {
+        val memory = RouteMemory()
+        val a = observation("start").copy(packageName = "calendar")
+        val b = observation("second").copy(packageName = "browser")
+        val c = observation("third").copy(packageName = "maps")
+        val tap = AgentAction.TapElement(1)
+        assertFalse(memory.record(a,tap,b,true))
+        assertFalse(memory.record(b,tap,c,true))
+        assertTrue(memory.record(c,AgentAction.Key("back"),a,true))
+        val renumbered = a.copy(tapTargets = mapOf(7 to a.tapTargets.getValue(1)))
+        assertEquals(setOf(7),memory.excluded(renumbered))
+        assertFalse(memory.blocked(b,tap))
+        assertFalse(memory.blocked(a,AgentAction.Swipe(10,100,10,20)))
     }
 }

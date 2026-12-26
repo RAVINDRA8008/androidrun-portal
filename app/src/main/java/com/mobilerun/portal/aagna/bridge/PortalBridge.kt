@@ -459,6 +459,15 @@ class PortalBridge(private val context: Context) {
     }
 
     private fun executeStartApp(action: AgentAction.StartApp): ActionResult {
+        if (action.appId == android.provider.Settings.ACTION_WIFI_SETTINGS) {
+            val intent = Intent(action.appId).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val handler = intent.resolveActivity(context.packageManager)
+                ?: return ActionResult(false, "No Wi-Fi settings handler", action.name)
+            return runCatching {
+                context.startActivity(intent)
+                ActionResult(true, "Opened Wi-Fi settings", action.name, data = handler.packageName)
+            }.getOrElse { ActionResult(false, "Could not open Wi-Fi settings", action.name) }
+        }
         val targetPkg = resolveLaunchablePackage(action.appId)
             ?: return ActionResult(false, "App not found: ${action.appId}", action.name)
         if (PrivacyFirewall.isProtectedScreen(targetPkg)) {

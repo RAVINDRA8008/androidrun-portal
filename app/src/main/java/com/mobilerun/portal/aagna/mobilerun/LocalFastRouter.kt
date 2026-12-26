@@ -91,26 +91,6 @@ object LocalFastRouter {
         " tell "
     )
 
-    private val APP_ALIASES = linkedMapOf(
-        "whatsapp" to "com.whatsapp",
-        "youtube" to "com.google.android.youtube",
-        "yt" to "com.google.android.youtube",
-        "district" to "com.application.zomato.district",
-        "zomato" to "com.application.zomato",
-        "swiggy" to "in.swiggy.android",
-        "blinkit" to "com.grofers.customerapp",
-        "zepto" to "com.zeptoconsumerapp",
-        "uber" to "com.ubercab",
-        "ola" to "com.olacabs.customer",
-        "rapido" to "com.rapido.passenger",
-        "maps" to "com.google.android.apps.maps",
-        "spotify" to "com.spotify.music",
-        "instagram" to "com.instagram.android",
-        "chrome" to "com.android.chrome",
-        "settings" to "com.android.settings",
-        "gmail" to "com.google.android.gm"
-    )
-
     fun parseCommand(utterance: String): FastCommand? {
         val clean = utterance.trim().replace(Regex("[.!?]+$"), "").trim()
         if (clean.isEmpty()) return null
@@ -216,16 +196,19 @@ object LocalFastRouter {
         }
     }
 
-    private fun openAppExact(context: Context, appQuery: String): FastRoute {
+    fun exactPackage(context: Context, appQuery: String): String? {
         val pm = context.packageManager
         val q = appQuery.trim()
         val ql = q.lowercase(Locale.ROOT)
-        val targetPkg = when {
+        return when {
             q.contains('.') && pm.getLaunchIntentForPackage(q) != null -> q
-            APP_ALIASES.containsKey(ql) -> APP_ALIASES[ql]
             else -> findExactInstalledPackageByLabel(context, ql)
-        } ?: return FastRoute.NotMatched
+        }
+    }
 
+    private fun openAppExact(context: Context, appQuery: String): FastRoute {
+        val pm = context.packageManager
+        val targetPkg = exactPackage(context, appQuery) ?: return FastRoute.NotMatched
         val launch = pm.getLaunchIntentForPackage(targetPkg)?.apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         } ?: return FastRoute.NotMatched
@@ -259,7 +242,19 @@ object LocalFastRouter {
                 val chars = cm.getCameraCharacteristics(id)
                 chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
             } ?: return FastRoute.NotMatched
-            cm.setTorchMode(cameraId, enabled)
+            val observed = java.util.concurrent.CountDownLatch(1)
+            val callback = object : CameraManager.TorchCallback() {
+                override fun onTorchModeChanged(id: String, state: Boolean) {
+                    if (id == cameraId && state == enabled) observed.countDown()
+                }
+            }
+            cm.registerTorchCallback(callback, android.os.Handler(android.os.Looper.getMainLooper()))
+            try {
+                cm.setTorchMode(cameraId, enabled)
+                if (!observed.await(2, java.util.concurrent.TimeUnit.SECONDS)) return FastRoute.NotMatched
+            } finally {
+                cm.unregisterTorchCallback(callback)
+            }
             FastRoute.Handled(if (enabled) "Flashlight turned on" else "Flashlight turned off")
         }.getOrElse { FastRoute.NotMatched }
     }
@@ -317,7 +312,7 @@ object LocalFastRouter {
         return runCatching {
             val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
                 putExtra(AlarmClock.EXTRA_LENGTH, cmd.seconds)
-                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                putExtra(AlarmClock.EXTRA_SKIP_UI, false)
                 cmd.label?.let { putExtra(AlarmClock.EXTRA_MESSAGE, it) }
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }

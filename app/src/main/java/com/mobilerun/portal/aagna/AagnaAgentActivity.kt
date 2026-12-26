@@ -1,9 +1,6 @@
 package com.mobilerun.portal.aagna
 
 import android.Manifest
-import android.app.NotificationChannel
-import android.app.NotificationManager
-import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -27,59 +24,30 @@ import android.widget.TextView
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import com.mobilerun.portal.BuildConfig
-import com.mobilerun.portal.R
-import com.mobilerun.portal.aagna.bridge.ActionResult
-import com.mobilerun.portal.aagna.bridge.AgentAction
 import com.mobilerun.portal.aagna.bridge.PortalBridge
 import com.mobilerun.portal.aagna.memory.EncryptedMemoryStore
-import com.mobilerun.portal.aagna.memory.MemoryCategory
-import com.mobilerun.portal.aagna.mobilerun.AppCardRepository
-import com.mobilerun.portal.aagna.mobilerun.FastRoute
-import com.mobilerun.portal.aagna.mobilerun.LocalFastRouter
-import com.mobilerun.portal.aagna.mobilerun.LoopCallbacks
-import com.mobilerun.portal.aagna.mobilerun.MobileRunLoop
-import com.mobilerun.portal.aagna.mobilerun.PortalBridgeDriver
-import com.mobilerun.portal.aagna.mobilerun.PrismSafetyGate
-import com.mobilerun.portal.aagna.mobilerun.SafetyDecision
-import com.mobilerun.portal.aagna.mobilerun.SarvamApiClient
-import com.mobilerun.portal.aagna.mobilerun.SarvamCompanionClient
-import com.mobilerun.portal.aagna.mobilerun.SarvamExecutorClient
-import com.mobilerun.portal.aagna.mobilerun.SarvamManagerClient
+import com.mobilerun.portal.aagna.service.AgentRunService
 import com.mobilerun.portal.aagna.service.AagnaVoiceService
 import com.mobilerun.portal.aagna.ui.OemSurvivalHelper
 import com.mobilerun.portal.aagna.voice.BulbulTtsClient
 import com.mobilerun.portal.aagna.voice.SaarasSttClient
 import com.mobilerun.portal.ui.MainActivity
 import java.util.Locale
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 1-screen Aagna Unified OS Command Center living directly inside `androidrun-portal`.
  */
 class AagnaAgentActivity : AppCompatActivity() {
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "aagna-agent-runner").apply { isDaemon = true }
-    }
-    private val activeCancelled = AtomicBoolean(false)
     private val isListening = AtomicBoolean(false)
-    private val isRunningGoal = AtomicBoolean(false)
-    private val uiTurnEpoch = AtomicLong(0L)
 
     private lateinit var memoryStore: EncryptedMemoryStore
     private lateinit var portalBridge: PortalBridge
-    private lateinit var apiClient: SarvamApiClient
-    private lateinit var companionClient: SarvamCompanionClient
     private lateinit var ttsClient: BulbulTtsClient
     private lateinit var sttClient: SaarasSttClient
-    private lateinit var appCards: AppCardRepository
 
     private lateinit var pillApiKey: TextView
     private lateinit var pillA11y: TextView
@@ -88,6 +56,8 @@ class AagnaAgentActivity : AppCompatActivity() {
     private lateinit var customTtsInput: EditText
     private lateinit var pocketModeSwitch: Switch
     private lateinit var incognitoSwitch: Switch
+    private lateinit var mascot: com.mobilerun.portal.aagna.ui.AagnaMascot
+    private lateinit var caption: TextView
     private lateinit var micBtn: Button
     private lateinit var commandInput: EditText
     private lateinit var runBtn: Button
@@ -98,40 +68,16 @@ class AagnaAgentActivity : AppCompatActivity() {
     private lateinit var safetyCancelBtn: Button
     private lateinit var logView: TextView
 
-    @Volatile
-    private var pendingSafetyLatch: CountDownLatch? = null
-
-    @Volatile
-    private var pendingSafetyApproved: Boolean = false
-
-    private val safetyRequestToken = AtomicLong(0L)
-
-    @Volatile
-    private var activeSafetyToken: Long = -1L
-
+    private var displayedToken: String? = null
     private var suppressPocketSwitchListener = false
     private var isActionReceiverRegistered = false
 
     private val aagnaActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
-                ACTION_SAFETY_CONFIRM -> {
-                    val token = intent.getLongExtra(EXTRA_SAFETY_TOKEN, -1L)
-                    resolvePendingSafety(token = token, approved = true)
-                }
-                ACTION_SAFETY_CANCEL -> {
-                    val token = intent.getLongExtra(EXTRA_SAFETY_TOKEN, -1L)
-                    resolvePendingSafety(token = token, approved = false)
-                }
-                AagnaVoiceService.ACTION_WAKE_WORD -> {
-                    val cmd = intent.getStringExtra(AagnaVoiceService.EXTRA_COMMAND).orEmpty().trim()
-                    if (cmd.isNotEmpty()) {
-                        runOnUiThread {
-                            commandInput.setText(cmd)
-                            runGoal(cmd)
-                        }
-                    }
-                }
+                AagnaVoiceService.VOICE_STATE -> { syncPocketModeSwitch(); renderAgentStatus() }
+                AgentRunService.UPDATE -> renderAgentStatus()
+                AagnaVoiceService.ACTION_WAKE_WORD -> handleIncomingCommandIntent(intent)
             }
         }
     }
@@ -145,9 +91,6 @@ class AagnaAgentActivity : AppCompatActivity() {
         }
 
         portalBridge = PortalBridge(this)
-        appCards = AppCardRepository.loadFromAssets(this)
-        apiClient = SarvamApiClient(apiKeyProvider = { resolveApiKey() })
-        companionClient = SarvamCompanionClient(apiClient)
         ttsClient = BulbulTtsClient(
             apiKeyProvider = { resolveApiKey() },
             customModelProvider = { memoryStore.getCustomTtsModel() }
@@ -180,7 +123,7 @@ class AagnaAgentActivity : AppCompatActivity() {
                     val normalized = partialText.lowercase(Locale.ROOT)
                     val isExplicitStop = STOP_WORDS.any { normalized.contains(it) }
                     if (isExplicitStop) {
-                        activeCancelled.set(true)
+                        AgentRunService.stop(this@AagnaAgentActivity)
                     }
                     runOnUiThread {
                         val suffix = if (isExplicitStop) " (stopping goal)" else ""
@@ -228,15 +171,13 @@ class AagnaAgentActivity : AppCompatActivity() {
         super.onResume()
         refreshStatus()
         syncPocketModeSwitch()
+        renderAgentStatus()
     }
 
     private fun handleIncomingCommandIntent(intent: Intent?) {
-        val cmd = intent?.getStringExtra(AagnaVoiceService.EXTRA_COMMAND)?.trim().orEmpty()
-        if (cmd.isNotEmpty()) {
-            intent?.removeExtra(AagnaVoiceService.EXTRA_COMMAND)
-            commandInput.setText(cmd)
-            runGoal(cmd)
-        }
+        val cmd = AagnaVoiceService.consumeCommand(this, intent ?: return) ?: return
+        commandInput.setText(cmd)
+        runGoal(cmd)
     }
 
     private fun syncPocketModeSwitch() {
@@ -248,8 +189,8 @@ class AagnaAgentActivity : AppCompatActivity() {
     private fun registerAagnaReceiver() {
         if (isActionReceiverRegistered) return
         val filter = IntentFilter().apply {
-            addAction(ACTION_SAFETY_CONFIRM)
-            addAction(ACTION_SAFETY_CANCEL)
+            addAction(AgentRunService.UPDATE)
+            addAction(AagnaVoiceService.VOICE_STATE)
             addAction(AagnaVoiceService.ACTION_WAKE_WORD)
         }
         ContextCompat.registerReceiver(
@@ -274,20 +215,20 @@ class AagnaAgentActivity : AppCompatActivity() {
         }
         root.addView(col)
 
-        // Header
-        col.addView(TextView(this).apply {
-            text = "Aagna Unified OS"
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        mascot = com.mobilerun.portal.aagna.ui.AagnaMascot(this)
+        header.addView(mascot, LinearLayout.LayoutParams(px(94),px(94)))
+        val copy = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(px(10),0,0,0) }
+        copy.addView(TextView(this).apply {
+            text = "Aagna"
             setTextColor(Color.parseColor(TEXT_PRIMARY))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 26f)
+            textSize = 28f
         })
-        col.addView(TextView(this).apply {
-            text = "Single-APK Sarvam AI + Mobilerun Accessibility + Payment Shield"
-            setTextColor(Color.parseColor(TEXT_MUTED))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setPadding(0, px(4), 0, px(14))
-        })
+        caption = TextView(this).apply { setTextColor(Color.parseColor(AMBER)); textSize = 14f }
+        copy.addView(caption)
+        header.addView(copy, LinearLayout.LayoutParams(0,LinearLayout.LayoutParams.WRAP_CONTENT,1f))
+        col.addView(header, matchWrapBottom(px(12)))
 
-        // Status Pills Card
         val statusCard = card(px(14))
         val pillsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         pillApiKey = statusPill(px(6))
@@ -345,7 +286,7 @@ class AagnaAgentActivity : AppCompatActivity() {
         // Pocket Mode & Memory Controls Card
         val controlsCard = card(px(14))
         pocketModeSwitch = Switch(this).apply {
-            text = "Pocket Mode & Wake-Word Service"
+            text = "Hands-free • Say “Hey Aagna”"
             setTextColor(Color.parseColor(TEXT_PRIMARY))
             setPadding(0, px(2), 0, px(8))
             setOnCheckedChangeListener { _, isChecked ->
@@ -403,14 +344,21 @@ class AagnaAgentActivity : AppCompatActivity() {
             if (txt.isNotEmpty()) runGoal(txt)
         }
         stopBtn = pillBtn("Stop") {
-            activeCancelled.set(true)
+            AgentRunService.stop(this@AagnaAgentActivity)
             ttsClient.bargeInCancel()
-            resolvePendingSafety(token = activeSafetyToken, approved = false)
+            pendingNotificationGoal = null
             appendLog("Stop requested.")
         }
         actionRow.addView(runBtn, LinearLayout.LayoutParams(0, px(44), 2f).apply { marginEnd = px(8) })
         actionRow.addView(stopBtn, LinearLayout.LayoutParams(0, px(44), 1f))
         cmdCard.addView(actionRow)
+        cmdCard.addView(pillBtn("Deep Task • Run typed goal") {
+            val goal = commandInput.text.toString().trim()
+            if (goal.isNotEmpty()) runGoal("deep task $goal") else appendLog("Enter a goal first.")
+        })
+        cmdCard.addView(pillBtn("Test FunctionGemma CPU") {
+            runGoal("deep task open Wi-Fi settings")
+        })
         col.addView(cmdCard, matchWrapBottom(px(12)))
 
         // Inline Safety Hold Confirm/Cancel Bar (initially hidden)
@@ -438,7 +386,7 @@ class AagnaAgentActivity : AppCompatActivity() {
                 setColor(Color.parseColor(GREEN))
             }
             setOnClickListener {
-                resolvePendingSafety(token = activeSafetyToken, approved = true)
+                displayedToken?.let { AgentRunService.answer(this@AagnaAgentActivity, it, true) }
             }
         }
         safetyCancelBtn = Button(this).apply {
@@ -450,7 +398,7 @@ class AagnaAgentActivity : AppCompatActivity() {
                 setColor(Color.parseColor(RED))
             }
             setOnClickListener {
-                resolvePendingSafety(token = activeSafetyToken, approved = false)
+                displayedToken?.let { AgentRunService.answer(this@AagnaAgentActivity, it, false) }
             }
         }
         confirmRow.addView(safetyConfirmBtn, LinearLayout.LayoutParams(0, px(44), 1f).apply { marginEnd = px(8) })
@@ -461,13 +409,23 @@ class AagnaAgentActivity : AppCompatActivity() {
 
         // Live Trace Log Card
         val traceCard = card(px(14))
-        traceCard.addView(sectionLabel("Live Step & Thought Trace"))
+        traceCard.addView(sectionLabel("Live task progress"))
         logView = TextView(this).apply {
             text = "Ready. Payment Shield protects PhonePe, GPay, Paytm, HDFC, SBI, ICICI & more."
             setTextColor(Color.parseColor("#D4CDC6"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
             setPadding(0, px(6), 0, 0)
         }
+        traceCard.addView(pillBtn("View last Deep Task report") {
+            val report = java.io.File(filesDir, "deep-task.log")
+            val view = TextView(this).apply {
+                setPadding(36,24,36,24)
+                text = if (report.exists()) report.readText() else "No deep tasks yet."
+                setTextIsSelectable(true)
+            }
+            AlertDialog.Builder(this).setTitle("MobileRun • Task report")
+                .setView(ScrollView(this).apply { addView(view) }).setPositiveButton("Close",null).show()
+        })
         traceCard.addView(logView)
         col.addView(traceCard, matchWrapBottom(px(12)))
 
@@ -504,6 +462,7 @@ class AagnaAgentActivity : AppCompatActivity() {
     }
 
     private fun startVoiceListening() {
+        if (AagnaVoiceService.isRunning) { appendLog("Hands-free is on. Say Hey Aagna."); return }
         if (!hasAudioPermission()) {
             ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
             return
@@ -524,6 +483,7 @@ class AagnaAgentActivity : AppCompatActivity() {
     }
 
     private fun startPocketModeService() {
+        if (isListening.get()) stopVoiceListening()
         val needed = mutableListOf<String>()
         if (!hasAudioPermission()) {
             needed.add(Manifest.permission.RECORD_AUDIO)
@@ -543,7 +503,7 @@ class AagnaAgentActivity : AppCompatActivity() {
         runCatching {
             val intent = Intent(this, AagnaVoiceService::class.java)
             ContextCompat.startForegroundService(this, intent)
-            appendLog("Pocket Mode & Wake-Word service started.")
+            appendLog("Hands-free started. Say Hey Aagna, or stop listening to exit.")
         }.onFailure { e ->
             syncPocketModeSwitch()
             appendLog("Could not start Pocket Mode service: ${e.message}")
@@ -557,213 +517,49 @@ class AagnaAgentActivity : AppCompatActivity() {
         }
     }
 
+    private var pendingNotificationGoal: String? = null
+    private val notificationPermission = registerForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) {
+        val goal = pendingNotificationGoal
+        pendingNotificationGoal = null
+        if (goal != null) runGoal(goal)
+    }
+
     private fun runGoal(goal: String) {
-        if (!isRunningGoal.compareAndSet(false, true)) {
+        if (pendingNotificationGoal != null || AgentRunService.running) {
             appendLog("Already running a goal — tap Stop first.")
             return
         }
-        activeCancelled.set(false)
+        if (!hasNotificationPermission()) appendLog("Allow notifications for cross-app approvals and Stop.")
+        val prefs = getPreferences(Context.MODE_PRIVATE)
+        if (!hasNotificationPermission() && !prefs.getBoolean("askedForGoalNotifications", false)) {
+            prefs.edit().putBoolean("askedForGoalNotifications", true).apply()
+            pendingNotificationGoal = goal
+            notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            return
+        }
         ttsClient.bargeInCancel()
-        val key = apiKeyInput.text.toString().trim()
-        if (key.isNotEmpty()) {
-            memoryStore.setSarvamApiKey(key)
-        }
-        refreshStatus()
-        appendLog("\n> $goal")
-
-        executor.execute {
-            try {
-                // 1. Sub-50ms local fast-path router (0 LLM calls).
-                val fastRoute = LocalFastRouter.tryRoute(this, goal)
-                if (fastRoute is FastRoute.Handled) {
-                    runOnUiThread { appendLog("  [FastRouter] ${fastRoute.message}") }
-                    speakReply(fastRoute.message)
-                    distillMemory(goal, fastRoute.message)
-                    return@execute
-                }
-
-                // 2. Full MobileRun Manager/Executor loop with Prism safety gate.
-                val loop = MobileRunLoop(
-                    driver = PortalBridgeDriver(portalBridge),
-                    manager = SarvamManagerClient(apiClient),
-                    executor = SarvamExecutorClient(apiClient),
-                    safetyGate = PrismSafetyGate(apiClient),
-                    appCards = appCards,
-                    callbacks = object : LoopCallbacks {
-                        override fun onStep(step: Int, subgoal: String, action: AgentAction, result: ActionResult) {
-                            runOnUiThread {
-                                appendLog("  [$step] ${action.name}: ${result.message}")
-                            }
-                        }
-
-                        override fun onStatus(status: String) {
-                            runOnUiThread { appendLog("  • $status") }
-                        }
-
-                        override fun requestUserConfirmation(decision: SafetyDecision, actionSummary: String): Boolean {
-                            return awaitInlineConfirmation(decision, actionSummary)
-                        }
-                    },
-                    cancelled = activeCancelled
-                )
-
-                val result = loop.run(goal)
-                runOnUiThread {
-                    appendLog("=> (${result.stopReason}, ${result.stepsExecuted} steps) ${result.message}")
-                }
-                speakReply(result.message)
-                distillMemory(goal, result.message)
-            } catch (e: Exception) {
-                runOnUiThread { appendLog("=> Error: ${e.message ?: "unknown failure"}") }
-            } finally {
-                isRunningGoal.set(false)
-            }
+        apiKeyInput.text.toString().trim().takeIf { it.isNotEmpty() }?.let(memoryStore::setSarvamApiKey)
+        appendLog("> $goal")
+        runCatching { AgentRunService.start(this, goal) }.onFailure {
+            appendLog("Could not start agent: ${it.message}")
         }
     }
 
-    private fun resolvePendingSafety(token: Long, approved: Boolean) {
-        if (token < 0L || token != activeSafetyToken) return
-        activeSafetyToken = -1L
-        pendingSafetyApproved = approved
-        pendingSafetyLatch?.countDown()
-        cancelSafetyNotification()
-        runOnUiThread {
-            if (::safetyHoldCard.isInitialized) {
-                safetyHoldCard.visibility = View.GONE
-            }
+    private fun renderAgentStatus() {
+        val pending = AgentRunService.question
+        mascot.mood = when {
+            pending != null -> "Approval"
+            AgentRunService.running -> "Working"
+            else -> AagnaVoiceService.mood
         }
-    }
-
-    private fun awaitInlineConfirmation(decision: SafetyDecision, actionSummary: String): Boolean {
-        val token = safetyRequestToken.incrementAndGet()
-        val latch = CountDownLatch(1)
-        pendingSafetyApproved = false
-        pendingSafetyLatch = latch
-        activeSafetyToken = token
-
-        val riskText = String.format(Locale.US, "%.2f", decision.riskScore)
-        val detailText = "$actionSummary\n${decision.reason}\nCategory: ${decision.category} (risk $riskText)"
-
-        runOnUiThread {
-            safetyHoldMessage.text = detailText
-            safetyHoldCard.visibility = View.VISIBLE
-        }
-
-        // Speak short prompt & post high-priority notification with Confirm/Cancel actions
-        // so the user can respond even when another app (e.g., YouTube/WhatsApp) is foregrounded.
-        speakReply("Confirmation needed: ${decision.reason}")
-        postSafetyConfirmationNotification(token, actionSummary, decision.reason)
-
-        val answered = try {
-            latch.await(SAFETY_CONFIRM_TIMEOUT_SEC, TimeUnit.SECONDS)
-        } catch (_: InterruptedException) {
-            false
-        }
-
-        if (activeSafetyToken == token) {
-            activeSafetyToken = -1L
-        }
-        pendingSafetyLatch = null
-        cancelSafetyNotification()
-        runOnUiThread { safetyHoldCard.visibility = View.GONE }
-        // Fail-closed: timeout or interruption always denies the action.
-        return answered && pendingSafetyApproved
-    }
-
-    private fun ensureSafetyNotificationChannel() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-                ?: return
-            if (manager.getNotificationChannel(SAFETY_CHANNEL_ID) == null) {
-                val channel = NotificationChannel(
-                    SAFETY_CHANNEL_ID,
-                    "Aagna Safety Confirmations",
-                    NotificationManager.IMPORTANCE_HIGH
-                ).apply {
-                    description = "Prompts requiring your approval before sensitive actions."
-                    setShowBadge(true)
-                }
-                manager.createNotificationChannel(channel)
-            }
-        }
-    }
-
-    private fun postSafetyConfirmationNotification(token: Long, actionSummary: String, reason: String) {
-        ensureSafetyNotificationChannel()
-        val openIntent = Intent(this, AagnaAgentActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        }
-        val openPending = PendingIntent.getActivity(
-            this,
-            SAFETY_NOTIFICATION_ID,
-            openIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val confirmIntent = Intent(ACTION_SAFETY_CONFIRM).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_SAFETY_TOKEN, token)
-        }
-        val confirmPending = PendingIntent.getBroadcast(
-            this,
-            (token * 2).toInt(),
-            confirmIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        val cancelIntent = Intent(ACTION_SAFETY_CANCEL).apply {
-            setPackage(packageName)
-            putExtra(EXTRA_SAFETY_TOKEN, token)
-        }
-        val cancelPending = PendingIntent.getBroadcast(
-            this,
-            (token * 2 + 1).toInt(),
-            cancelIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-
-        val notification = NotificationCompat.Builder(this, SAFETY_CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
-            .setContentTitle("Safety confirmation needed")
-            .setContentText("$actionSummary — $reason")
-            .setStyle(NotificationCompat.BigTextStyle().bigText("$actionSummary\n$reason"))
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setCategory(NotificationCompat.CATEGORY_ALARM)
-            .setOngoing(true)
-            .setContentIntent(openPending)
-            .addAction(0, "Confirm", confirmPending)
-            .addAction(0, "Cancel", cancelPending)
-            .build()
-
-        runCatching {
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            manager?.notify(SAFETY_NOTIFICATION_ID, notification)
-        }
-    }
-
-    private fun cancelSafetyNotification() {
-        runCatching {
-            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            manager?.cancel(SAFETY_NOTIFICATION_ID)
-        }
-    }
-
-    private fun speakReply(text: String) {
-        if (text.isBlank() || resolveApiKey().isEmpty()) return
-        val epoch = uiTurnEpoch.incrementAndGet()
-        ttsClient.speak(text = text, turnEpoch = epoch)
-    }
-
-    private fun distillMemory(userTurn: String, assistantTurn: String) {
-        if (memoryStore.isIncognito() || resolveApiKey().isEmpty()) return
-        companionClient.distillMemoryAsync(userTurn, assistantTurn) { categoryRaw, fact ->
-            val cat = when (categoryRaw.lowercase(Locale.ROOT)) {
-                "identity" -> MemoryCategory.IDENTITY
-                "contact", "people" -> MemoryCategory.PEOPLE
-                "goal", "goals" -> MemoryCategory.GOALS
-                "preference", "preferences", "routine" -> MemoryCategory.PREFERENCES
-                else -> MemoryCategory.EPISODIC
-            }
-            memoryStore.addFact(cat, fact)
-        }
+        caption.text = if (AagnaVoiceService.isRunning) "${mascot.mood} • Say Hey Aagna"
+            else if (AgentRunService.running) mascot.mood else "Turn on hands-free to talk"
+        displayedToken = pending?.first
+        safetyHoldMessage.text = pending?.second.orEmpty()
+        safetyHoldCard.visibility = if (pending == null) View.GONE else View.VISIBLE
+        AgentRunService.lastStatus.takeIf { it.isNotBlank() && it != logBuffer.lastOrNull() }?.let(::appendLog)
     }
 
     private fun showOemGuideDialog() {
@@ -876,28 +672,18 @@ class AagnaAgentActivity : AppCompatActivity() {
         ).apply { bottomMargin = bottomMarginPx }
 
     override fun onDestroy() {
-        activeCancelled.set(true)
-        resolvePendingSafety(token = activeSafetyToken, approved = false)
         if (isActionReceiverRegistered) {
             runCatching { unregisterReceiver(aagnaActionReceiver) }
             isActionReceiverRegistered = false
         }
         sttClient.release()
         ttsClient.release()
-        companionClient.shutdown()
-        executor.shutdownNow()
         super.onDestroy()
     }
 
     companion object {
         private const val REQ_RECORD_AUDIO = 101
         private const val REQ_POST_NOTIFICATIONS = 102
-        private const val SAFETY_CONFIRM_TIMEOUT_SEC = 25L
-        private const val SAFETY_CHANNEL_ID = "aagna_safety_channel"
-        private const val SAFETY_NOTIFICATION_ID = 4201
-        private const val ACTION_SAFETY_CONFIRM = "com.mobilerun.portal.aagna.SAFETY_CONFIRM"
-        private const val ACTION_SAFETY_CANCEL = "com.mobilerun.portal.aagna.SAFETY_CANCEL"
-        private const val EXTRA_SAFETY_TOKEN = "safety_token"
         private const val MAX_LOG_LINES = 80
         private val STOP_WORDS = setOf("stop", "cancel", "ruk", "aapu")
         private val logBuffer = ArrayDeque<String>()

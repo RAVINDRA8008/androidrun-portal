@@ -46,6 +46,7 @@ open class SarvamManagerClient(
 
         private const val SYSTEM_PROMPT =
             "You are the planning manager for an Android phone agent. " +
+                "For ordered tasks with no completed subgoals, always call set_plan. A command dashboard or empty UI tree is never evidence the actions happened. " +
                 "FIRST check the Current Screen and Completed Subgoals: if the user's goal is ALREADY visibly achieved on screen " +
                 "(e.g., requested media is playing, Pause button/elapsed time visible, target page/chat/result open, or action completed), " +
                 "call `complete(success=true, ...)` IMMEDIATELY instead of re-planning earlier steps. " +

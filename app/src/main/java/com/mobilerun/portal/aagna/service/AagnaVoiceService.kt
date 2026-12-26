@@ -2,6 +2,17 @@ package com.mobilerun.portal.aagna.service
 
 import android.Manifest
 import android.app.Notification
+import android.content.BroadcastReceiver
+import android.content.IntentFilter
+import android.app.KeyguardManager
+import android.os.Handler
+import android.os.SystemClock
+import com.mobilerun.portal.aagna.memory.EncryptedMemoryStore
+import com.mobilerun.portal.aagna.mobilerun.SarvamApiClient
+import com.mobilerun.portal.aagna.mobilerun.SarvamCompanionClient
+import com.mobilerun.portal.aagna.voice.ExpressiveSpeaker
+import com.mobilerun.portal.aagna.voice.VoiceTurns
+import com.mobilerun.portal.aagna.wakeword.WakeWordMatcher
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
@@ -30,10 +41,26 @@ import com.mobilerun.portal.aagna.wakeword.WakeWordAndPocketGuard
 class AagnaVoiceService : Service() {
 
     companion object {
+        const val VOICE_STATE = "com.mobilerun.portal.aagna.VOICE_STATE"
+        @Volatile var mood = "Ready"
+            private set
         const val ACTION_START = "com.mobilerun.portal.aagna.START_VOICE"
         const val ACTION_STOP = "com.mobilerun.portal.aagna.STOP_VOICE"
         const val ACTION_WAKE_WORD = "com.mobilerun.portal.aagna.WAKE_WORD"
         const val EXTRA_COMMAND = "command"
+        private const val EXTRA_WAKE_ID = "wake_id"
+
+        // Broadcast, direct launch and notification all deliver the same utterance.
+        // Both issuance and consumption run on the main thread.
+        fun consumeCommand(context: Context, intent: Intent): String? {
+            val id = intent.getStringExtra(EXTRA_WAKE_ID) ?: return null
+            val prefs = context.getSharedPreferences("aagna_wake", Context.MODE_PRIVATE)
+            if (prefs.getString(EXTRA_WAKE_ID, null) != id) return null
+            prefs.edit().remove(EXTRA_WAKE_ID).apply()
+            val manager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            manager.cancel(WAKE_NOTIFICATION_ID)
+            return intent.getStringExtra(EXTRA_COMMAND)?.trim()?.takeIf { it.isNotEmpty() }
+        }
         const val CHANNEL_ID = "aagna_voice_fgs_channel"
         const val NOTIFICATION_ID = 4101
         const val WAKE_CHANNEL_ID = "aagna_wake_channel"
@@ -68,6 +95,18 @@ class AagnaVoiceService : Service() {
         }
     }
 
+    private val main = Handler(android.os.Looper.getMainLooper())
+    private val store by lazy { EncryptedMemoryStore(this) }
+    private val speaker by lazy { ExpressiveSpeaker(this) { store.getSarvamApiKey() } }
+    private val chat by lazy { SarvamCompanionClient(SarvamApiClient({ store.getSarvamApiKey() })) }
+    private val history = mutableListOf<Pair<String,String>>()
+    private var chatCall: okhttp3.Call? = null
+    private var until = 0L
+    private var questionToken: String? = null
+    private var challenge = 0
+    private var listeningForCode = false
+    private var wasRunning = false
+    private var registered = false
     private var wakeWordGuard: WakeWordAndPocketGuard? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -113,12 +152,22 @@ class AagnaVoiceService : Service() {
         }
 
         isRunning = true
-        startWakeWordGuard()
+        if (!registered) {
+            registered = true
+            ContextCompat.registerReceiver(this, updates, IntentFilter(AgentRunService.UPDATE), ContextCompat.RECEIVER_NOT_EXPORTED)
+            startWakeWordGuard()
+            say("Hi, I'm Aagna! What shall we do?", true)
+        }
         return START_NOT_STICKY
     }
 
     override fun onDestroy() {
         isRunning = false
+        if (registered) unregisterReceiver(updates)
+        chatCall?.cancel()
+        chat.shutdown()
+        speaker.release()
+        showMood("Ready")
         runCatching { wakeWordGuard?.release() }
         wakeWordGuard = null
         super.onDestroy()
@@ -129,21 +178,119 @@ class AagnaVoiceService : Service() {
         runCatching {
             val guard = WakeWordAndPocketGuard(
                 context = applicationContext,
-                onWakeWordDetected = { _, trailingCommand ->
-                    handleWakeWord(trailingCommand)
-                }
+                onWakeWordDetected = { _, cmd -> respond(cmd) },
+                onUtterance = ::hear
             )
             wakeWordGuard = guard
             guard.start()
         }
     }
 
+    private fun showMood(value: String) {
+        mood = value
+        sendBroadcast(Intent(VOICE_STATE).setPackage(packageName))
+    }
+
+    private fun say(text: String, expressive: Boolean = false, after: () -> Unit = {}) {
+        if (!isRunning || getSystemService(KeyguardManager::class.java).isDeviceLocked) return
+        showMood(if (questionToken == null) "Speaking" else "Approval")
+        wakeWordGuard?.setSpeaking(true)
+        speaker.speak(text, expressive) {
+            if (isRunning) {
+                wakeWordGuard?.setSpeaking(false)
+                until = SystemClock.elapsedRealtime() + 20000
+                showMood("Listening")
+                after()
+            }
+        }
+    }
+
+    private val updates = object : BroadcastReceiver() {
+        override fun onReceive(context: Context, intent: Intent) {
+            val q = AgentRunService.question
+            if (q != null && q.first != questionToken) {
+                questionToken = q.first
+                listeningForCode = false
+                challenge = java.security.SecureRandom().nextInt(90) + 10
+                val summary = q.second.substringBeforeLast('\n').take(225)
+                say("May I do this? $summary. The number is $challenge. Say approve followed by the number, or say cancel.") {
+                    listeningForCode = AgentRunService.question?.first == q.first
+                }
+            } else if (q == null) {
+                listeningForCode = false
+                questionToken = null
+                if (!AgentRunService.running && wasRunning) {
+                    say(AgentRunService.lastStatus.take(240).ifBlank { "Task finished." },
+                        AgentRunService.lastStatus.startsWith("Completed"))
+                } else if (AgentRunService.running) showMood("Working")
+            }
+            wasRunning = AgentRunService.running
+        }
+    }
+
+    private fun hear(raw: String): Boolean {
+        if (getSystemService(KeyguardManager::class.java).isDeviceLocked) return true
+        val text = VoiceTurns.clean(raw)
+        val q = AgentRunService.question
+        if (q != null) {
+            if (q.first == questionToken && listeningForCode) {
+                VoiceTurns.approval(text, challenge)?.let {
+                    listeningForCode = false
+                    AgentRunService.answer(this, q.first, it)
+                }
+            }
+            return true
+        }
+        if (text in setOf("stop listening", "goodbye aagna")) { stopSelf(); return true }
+        if (AgentRunService.running) {
+            if (text in setOf("cancel", "stop", "stop task", "cancel task")) AgentRunService.stop(this)
+            return true
+        }
+        if (SystemClock.elapsedRealtime() > until) return false
+        respond(if (WakeWordMatcher.isWakeWordMatch(raw)) WakeWordMatcher.stripWakeWord(raw) else raw)
+        return true
+    }
+
+    private fun respond(raw: String) {
+        if (!isRunning || getSystemService(KeyguardManager::class.java).isDeviceLocked) return
+        val cmd = raw.trim()
+        val text = VoiceTurns.clean(cmd)
+        if (text.isBlank() || text in setOf("hi","hello","hey")) return say("I'm here. What can I help with?", true)
+        if (text in setOf("cancel","stop","no","yes","thanks","thank you")) {
+            until = 0
+            showMood("Ready")
+            return
+        }
+        chatCall?.cancel()
+        showMood("Thinking")
+        if (VoiceTurns.isChat(text)) {
+            chatCall = runCatching {
+                chat.streamChatReply(cmd, "", history.takeLast(8), {}, { reply ->
+                    main.post {
+                        if (isRunning && !AgentRunService.running && AgentRunService.question == null) {
+                            history.add("user" to cmd)
+                            history.add("assistant" to reply)
+                            while (history.size > 8) history.removeAt(0)
+                            say(reply)
+                        }
+                    }
+                }, { main.post { if (!AgentRunService.running) say("I couldn't reach the conversation service.") } })
+            }.getOrElse { say("I couldn't connect."); null }
+        } else {
+            until = 0
+            runCatching { AgentRunService.start(this, cmd) }.onFailure { handleWakeWord(cmd) }
+        }
+    }
+
     private fun handleWakeWord(trailingCommand: String) {
+        val id = java.util.UUID.randomUUID().toString()
+        getSharedPreferences("aagna_wake", Context.MODE_PRIVATE).edit()
+            .putString(EXTRA_WAKE_ID, id).apply()
         val broadcast = Intent(ACTION_WAKE_WORD).apply {
             setPackage(packageName)
+            putExtra(EXTRA_WAKE_ID, id)
             putExtra(EXTRA_COMMAND, trailingCommand)
         }
-        runCatching { sendBroadcast(broadcast) }
 
         // Post a high-priority heads-up notification carrying EXTRA_COMMAND so
         // Android 10-16 Background Activity Launch restrictions never silently drop it.
@@ -151,6 +298,7 @@ class AagnaVoiceService : Service() {
         val openIntent = Intent(this, AagnaAgentActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
             if (trailingCommand.isNotBlank()) {
+                putExtra(EXTRA_WAKE_ID, id)
                 putExtra(EXTRA_COMMAND, trailingCommand)
             }
         }
@@ -180,8 +328,14 @@ class AagnaVoiceService : Service() {
             manager?.notify(WAKE_NOTIFICATION_ID, wakeNotification)
         }
 
-        // Best-effort direct launch when BAL allows (e.g., overlay / foreground state).
-        runCatching { startActivity(openIntent) }
+        // Give an existing runner first chance without pulling it over the target app.
+        if (trailingCommand.isNotBlank()) sendBroadcast(broadcast)
+        android.os.Handler(mainLooper).postDelayed({
+            if (getSharedPreferences("aagna_wake", Context.MODE_PRIVATE)
+                    .getString(EXTRA_WAKE_ID, null) == id) {
+                runCatching { startActivity(openIntent) }
+            }
+        }, 350L)
     }
 
     private fun ensureWakeNotificationChannel() {
@@ -244,7 +398,7 @@ class AagnaVoiceService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Aagna listening")
-            .setContentText("Say the wake word to start a voice command.")
+            .setContentText("Say Hey Aagna. Say stop listening to exit.")
             .setOngoing(true)
             .setContentIntent(openPending)
             .addAction(0, "Stop", stopPending)

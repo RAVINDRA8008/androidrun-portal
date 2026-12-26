@@ -15,7 +15,7 @@ val defaultSarvamApiKey = (localProps.getProperty("SARVAM_API_KEY") ?: System.ge
 
 android {
     namespace = "com.mobilerun.portal"
-    compileSdk = 34
+    compileSdk = 36
 
     defaultConfig {
         applicationId = "com.mobilerun.portal"
@@ -91,6 +91,7 @@ android {
 }
 
 dependencies {
+    implementation("com.google.ai.edge.litertlm:litertlm-android:0.10.0")
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)
